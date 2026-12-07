@@ -1,0 +1,421 @@
+package app.contactphotos
+
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
+import android.graphics.Typeface
+import android.os.Bundle
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.*
+import kotlinx.coroutines.*
+import org.drinkless.tdlib.TdApi
+import java.io.File
+import java.security.MessageDigest
+
+class Conflict(val contact: PhoneContact, val photo: TgPhoto, val hash: String)
+class SyncResult(
+    val total: Int, val matched: Int, val added: Int, val failed: Int,
+    val conflicts: List<Conflict>, val note: String? = null
+)
+
+class MainActivity : Activity() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var tg: TelegramClient
+    private lateinit var wa: WaClient
+    private lateinit var holder: LinearLayout
+    private val prefs by lazy { getSharedPreferences("p", MODE_PRIVATE) }
+    private var status: TextView? = null
+    private var inTg = false
+    private var tgStarted = false
+    private var source = "tg"
+
+    private val perms = arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.WRITE_CONTACTS)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        holder = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(48), dp(16), dp(24))
+        }
+        setContentView(ScrollView(this).apply { addView(holder) })
+        tg = TelegramClient(applicationContext)
+        wa = WaClient(applicationContext)
+        if (!hasPerms()) requestPermissions(perms, 1)
+        showMenu()
+    }
+
+    override fun onDestroy() { scope.cancel(); super.onDestroy() }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun hasPerms() = perms.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+    private fun toast(t: String?) = Toast.makeText(this, t ?: "خطا", Toast.LENGTH_LONG).show()
+
+    // ---------- UI helpers ----------
+    private fun clear() { holder.removeAllViews(); status = null }
+
+    private fun title(t: String) = TextView(this).apply {
+        text = t; textSize = 20f; setPadding(0, 0, 0, dp(12))
+    }.also { holder.addView(it) }
+
+    private fun label(t: String) = TextView(this).apply {
+        text = t; textSize = 15f; setPadding(0, dp(4), 0, dp(4))
+    }.also { holder.addView(it) }
+
+    private fun edit(h: String, type: Int, value: String = "") = EditText(this).apply {
+        hint = h; inputType = type; setText(value); setSingleLine()
+    }.also { holder.addView(it) }
+
+    private fun btn(t: String, onClick: () -> Unit) = Button(this).apply {
+        text = t; setOnClickListener { onClick() }
+    }.also { holder.addView(it) }
+
+    private fun showMsg(t: String) { clear(); label(t) }
+
+    // ---------- main menu ----------
+    private fun showMenu() {
+        clear(); inTg = false
+        title("عکس مخاطب‌ها")
+        label("عکس پروفایل مخاطبین را از کدام برنامه بگیرم؟")
+        btn("تلگرام") { openTelegram() }
+        btn("واتساپ") { openWhatsApp() }
+    }
+
+    // ---------- Telegram: setup & login ----------
+    private fun showApiForm() {
+        clear()
+        title("اتصال به تلگرام")
+        label("از آدرس زیر api_id و api_hash بگیر (با شماره خودت وارد شو و یک اپ بساز):")
+        label("my.telegram.org")
+        val idE = edit("api_id", InputType.TYPE_CLASS_NUMBER)
+        val hashE = edit("api_hash", InputType.TYPE_CLASS_TEXT)
+        btn("ذخیره و ادامه") {
+            val id = idE.text.toString().trim().toIntOrNull()
+            val h = hashE.text.toString().trim()
+            if (id == null || h.isEmpty()) { toast("هر دو مقدار را وارد کن"); return@btn }
+            prefs.edit().putInt("api_id", id).putString("api_hash", h).apply()
+            openTelegram()
+        }
+        btn("بازگشت به منو") { showMenu() }
+    }
+
+    private fun openTelegram() {
+        inTg = true
+        val id = prefs.getInt("api_id", 0)
+        val hash = prefs.getString("api_hash", "") ?: ""
+        if (id == 0 || hash.isEmpty()) { showApiForm(); return }
+        if (!tgStarted) {
+            tgStarted = true
+            showMsg("در حال اتصال...")
+            tg.start(id, hash)
+            scope.launch { tg.state.collect { if (inTg) render(it) } }
+        } else render(tg.state.value)
+    }
+
+    private fun fire(req: Any) {
+        scope.launch { try { tg.call(req) } catch (e: Exception) { toast(e.message) } }
+    }
+
+    private fun showInput(h: String, buttonText: String, type: Int, submit: (String) -> Unit) {
+        clear()
+        title("ورود به تلگرام")
+        val e = edit(h, type)
+        btn(buttonText) { val v = e.text.toString().trim(); if (v.isNotEmpty()) submit(v) }
+        btn("بازگشت به منو") { showMenu() }
+    }
+
+    private fun render(s: TdApi.AuthorizationState?) {
+        when (s) {
+            null, is TdApi.AuthorizationStateWaitTdlibParameters -> showMsg("در حال اتصال...")
+            is TdApi.AuthorizationStateWaitPhoneNumber ->
+                showInput("شماره تلگرام با کد کشور (+98...)", "ارسال کد", InputType.TYPE_CLASS_PHONE) {
+                    fire(TdApi.SetAuthenticationPhoneNumber(it, null))
+                }
+            is TdApi.AuthorizationStateWaitCode ->
+                showInput("کدی که تلگرام فرستاد", "تأیید", InputType.TYPE_CLASS_NUMBER) {
+                    fire(TdApi.CheckAuthenticationCode(it))
+                }
+            is TdApi.AuthorizationStateWaitPassword ->
+                showInput("رمز تأیید دو مرحله‌ای", "ورود",
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD) {
+                    fire(TdApi.CheckAuthenticationPassword(it))
+                }
+            is TdApi.AuthorizationStateReady -> showHome()
+            else -> showMsg("وضعیت نامشخص: ${s.javaClass.simpleName}")
+        }
+    }
+
+    // ---------- Telegram: home & sync ----------
+    private fun showHome(message: String? = null) {
+        clear()
+        title("عکس مخاطب‌ها از تلگرام")
+        label("مخاطبینی که عکس ندارند خودکار عکس می‌گیرند. برای مخاطبینی که از قبل عکس دارند، اول عکس‌ها را نشانت می‌دهم و تو انتخاب می‌کنی.")
+        if (message != null) label(message)
+        btn("شروع همگام‌سازی") { runSync() }
+        status = label("")
+        btn("خروج از حساب تلگرام") {
+            fire(TdApi.LogOut())
+            toast("بعد از خروج، اپ را کامل ببند و دوباره باز کن")
+        }
+        btn("بازگشت به منو") { showMenu() }
+    }
+
+    private fun runSync() {
+        if (!hasPerms()) { toast("اول دسترسی مخاطبین را بده"); requestPermissions(perms, 1); return }
+        source = "tg"
+        status?.text = "در حال خواندن مخاطبین..."
+        scope.launch {
+            try {
+                val r = withContext(Dispatchers.IO) { doSync() }
+                finish(r)
+            } catch (e: Exception) {
+                status?.text = "خطا: ${e.message}"
+            }
+        }
+    }
+
+    private suspend fun doSync(): SyncResult {
+        val contacts = ContactsHelper.load(contentResolver)
+        val photos = tg.fetchPhotos { d, t -> runOnUiThread { status?.text = "دریافت عکس‌ها از تلگرام: $d از $t" } }
+        val found = HashMap<Long, TgPhoto>()
+        for (c in contacts) {
+            val p = c.keys.firstNotNullOfOrNull { photos[it] } ?: continue
+            found[c.id] = p
+        }
+        return process(contacts, found)
+    }
+
+    // ---------- shared: apply / review ----------
+    private fun process(contacts: List<PhoneContact>, found: Map<Long, TgPhoto>, note: String? = null): SyncResult {
+        val cr = contentResolver
+        var added = 0; var failed = 0; var matched = 0
+        val conflicts = mutableListOf<Conflict>()
+        for (c in contacts) {
+            val p = found[c.id] ?: continue
+            matched++
+            val hash = md5(File(p.path).readBytes())
+            if (c.photoUri == null) {
+                val jpeg = ContactsHelper.prepareJpeg(p.path)
+                if (jpeg != null && ContactsHelper.writePhoto(cr, c.id, jpeg)) {
+                    added++; prefs.edit().putString("h_${c.id}", hash).apply()
+                } else failed++
+            } else if (prefs.getString("h_${c.id}", null) != hash) {
+                conflicts.add(Conflict(c, p, hash))
+            }
+        }
+        return SyncResult(contacts.size, matched, added, failed, conflicts, note)
+    }
+
+    private fun finish(r: SyncResult) {
+        val summary = "مخاطبین گوشی: ${r.total}\nعکس پیدا شده: ${r.matched}\n" +
+                "عکس خودکار اضافه شد: ${r.added}" +
+                (if (r.failed > 0) "\nناموفق: ${r.failed}" else "") +
+                (if (r.note != null) "\n${r.note}" else "")
+        if (r.conflicts.isEmpty()) goHome(summary) else showReview(r.conflicts, summary)
+    }
+
+    private fun goHome(message: String) { if (source == "wa") showWaHome(message) else showHome(message) }
+
+    private fun md5(b: ByteArray) =
+        MessageDigest.getInstance("MD5").digest(b).joinToString("") { "%02x".format(it) }
+
+    private fun showReview(conflicts: List<Conflict>, summary: String) {
+        clear()
+        title("این مخاطبین از قبل عکس دارند")
+        label(summary)
+        label("هر کدام را که می‌خواهی عکسش عوض شود تیک بزن. (راست: عکس فعلی، چپ: عکس جدید)")
+        val checks = mutableListOf<Pair<CheckBox, Conflict>>()
+        btn("انتخاب همه") { val all = checks.any { !it.first.isChecked }; checks.forEach { it.first.isChecked = all } }
+        btn("اعمال انتخاب‌شده‌ها") {
+            val selected = checks.filter { it.first.isChecked }.map { it.second }
+            if (selected.isEmpty()) { goHome(summary + "\nچیزی جایگزین نشد."); return@btn }
+            scope.launch {
+                var ok = 0; var bad = 0
+                withContext(Dispatchers.IO) {
+                    for (c in selected) {
+                        val jpeg = ContactsHelper.prepareJpeg(c.photo.path)
+                        if (jpeg != null && ContactsHelper.writePhoto(contentResolver, c.contact.id, jpeg)) {
+                            ok++; prefs.edit().putString("h_${c.contact.id}", c.hash).apply()
+                        } else bad++
+                    }
+                }
+                goHome(summary + "\nجایگزین شد: $ok" + (if (bad > 0) "\nناموفق: $bad" else ""))
+            }
+        }
+        for (c in conflicts) {
+            val cb = CheckBox(this)
+            checks.add(cb to c)
+            val cur = ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(72), dp(72)); scaleType = ImageView.ScaleType.CENTER_CROP
+            }
+            val nw = ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(72), dp(72)); scaleType = ImageView.ScaleType.CENTER_CROP
+            }
+            val arrow = TextView(this).apply { text = "←"; textSize = 20f; setPadding(dp(8), 0, dp(8), 0) }
+            val name = TextView(this).apply { text = c.contact.name; setPadding(dp(8), 0, 0, 0) }
+            holder.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(8), 0, dp(8))
+                addView(cb); addView(cur); addView(arrow); addView(nw); addView(name)
+            })
+            scope.launch {
+                val (a, b) = withContext(Dispatchers.IO) {
+                    ContactsHelper.thumbFromUri(contentResolver, c.contact.photoUri!!) to
+                            ContactsHelper.thumbFromFile(c.photo.path)
+                }
+                if (a != null) cur.setImageBitmap(a)
+                if (b != null) nw.setImageBitmap(b)
+            }
+        }
+    }
+
+    // ---------- WhatsApp ----------
+    private fun openWhatsApp() {
+        inTg = false
+        try {
+            wa.init()
+        } catch (e: Throwable) {
+            showMsg("خطا در راه‌اندازی واتساپ: ${e.message}")
+            holder.addView(Button(this).apply { text = "بازگشت به منو"; setOnClickListener { showMenu() } })
+            return
+        }
+        if (wa.isLoggedIn()) showWaHome() else showWaPair()
+    }
+
+    private fun showWaPair() {
+        clear()
+        title("اتصال به واتساپ")
+        label("اپ مثل «واتساپ وب» به‌عنوان یک دستگاه لینک‌شده وصل می‌شود. شماره‌ات را با کد کشور بنویس تا یک کد ۸ حرفی بدهم.")
+        label("ریسک: واتساپ این کار را رسماً قبول ندارد و ممکن است شماره را محدود کند.")
+        val phoneE = edit("شماره واتساپ با کد کشور (+98...)", InputType.TYPE_CLASS_PHONE)
+        btn("دریافت کد اتصال") {
+            val ph = phoneE.text.toString().trim()
+            if (ph.isEmpty()) return@btn
+            status?.text = "در حال اتصال..."
+            scope.launch {
+                try {
+                    val code = wa.pair(ph)
+                    showWaCode(code)
+                } catch (e: Exception) {
+                    status?.text = "خطا: ${e.message}"
+                }
+            }
+        }
+        status = label("")
+        btn("بازگشت به منو") { showMenu() }
+    }
+
+    private fun showWaCode(code: String) {
+        clear()
+        title("کد اتصال")
+        holder.addView(TextView(this).apply {
+            text = code; textSize = 34f; typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER; setPadding(0, dp(16), 0, dp(16)); setTextIsSelectable(true)
+        })
+        label("در واتساپ برو به: تنظیمات ← دستگاه‌های لینک‌شده ← لینک کردن دستگاه ← «لینک با شماره تلفن» و این کد را وارد کن.")
+        val st = label("منتظر تأیید...")
+        scope.launch {
+            var waited = 0
+            while (!wa.isLoggedIn() && waited < 300) { delay(1000); waited++ }
+            if (wa.isLoggedIn()) {
+                st.text = "وصل شد."
+                delay(1500)
+                showWaHome()
+            } else {
+                st.text = "زمان تمام شد. دوباره امتحان کن."
+            }
+        }
+        btn("بازگشت به منو") { showMenu() }
+    }
+
+    private fun showWaHome(message: String? = null) {
+        clear()
+        title("عکس مخاطب‌ها از واتساپ")
+        label("برای کم شدن ریسک، عکس‌ها آهسته گرفته می‌شوند (حدود ۲ تا ۴ ثانیه برای هر مخاطب) و هر مخاطب تا ۷ روز دوباره چک نمی‌شود. حین کار، اپ را باز و صفحه را روشن نگه دار.")
+        label("کد کشور برای شماره‌هایی که با 0 شروع می‌شوند (ایران: 98):")
+        val ccE = edit("کد کشور", InputType.TYPE_CLASS_NUMBER, prefs.getString("cc", "98") ?: "98")
+        if (message != null) label(message)
+        btn("شروع همگام‌سازی") {
+            val cc = ccE.text.toString().trim().ifEmpty { "98" }
+            prefs.edit().putString("cc", cc).apply()
+            runWaSync(cc)
+        }
+        status = label("")
+        btn("خروج از حساب واتساپ") {
+            scope.launch {
+                try { wa.logout(); showWaPair() } catch (e: Exception) { toast(e.message) }
+            }
+        }
+        btn("بازگشت به منو") { showMenu() }
+    }
+
+    private fun runWaSync(cc: String) {
+        if (!hasPerms()) { toast("اول دسترسی مخاطبین را بده"); requestPermissions(perms, 1); return }
+        source = "wa"
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        status?.text = "در حال اتصال به واتساپ..."
+        scope.launch {
+            try {
+                val r = withContext(Dispatchers.IO) { doWaSync(cc) }
+                finish(r)
+            } catch (e: Exception) {
+                status?.text = "خطا: ${e.message}"
+            } finally {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+    }
+
+    private fun setStatus(t: String) = runOnUiThread { status?.text = t }
+
+    private suspend fun doWaSync(cc: String): SyncResult {
+        wa.connect()
+        val now = System.currentTimeMillis()
+        val week = 7L * 24 * 3600 * 1000
+        val contacts = ContactsHelper.load(contentResolver)
+        val todo = contacts.filter { now - prefs.getLong("wa_t_${it.id}", 0L) > week }
+
+        // 1) which numbers are on WhatsApp
+        val numbers = LinkedHashSet<String>()
+        for (c in todo) for (r in c.raws) Intl.normalize(r, cc)?.let { numbers.add(it) }
+        val onWa = HashMap<String, String>()
+        val chunks = numbers.toList().chunked(30)
+        for ((i, chunk) in chunks.withIndex()) {
+            setStatus("بررسی شماره‌ها در واتساپ: ${i + 1} از ${chunks.size}")
+            onWa.putAll(wa.check(chunk))
+            delay(1500)
+        }
+
+        // 2) photos, slowly
+        val found = HashMap<Long, TgPhoto>()
+        val targets = ArrayList<Pair<PhoneContact, String>>()
+        for (c in todo) {
+            val jid = c.raws.firstNotNullOfOrNull { r -> Intl.normalize(r, cc)?.let { onWa[it] } }
+            if (jid == null) prefs.edit().putLong("wa_t_${c.id}", now).apply() else targets.add(c to jid)
+        }
+        var note: String? = null
+        var errors = 0
+        for ((i, t) in targets.withIndex()) {
+            val (c, jid) = t
+            setStatus("دریافت عکس از واتساپ: ${i + 1} از ${targets.size}")
+            try {
+                val bytes = wa.photo(jid)
+                if (bytes != null && bytes.isNotEmpty()) {
+                    val f = File(cacheDir, "wa_${c.id}.jpg")
+                    f.writeBytes(bytes)
+                    found[c.id] = TgPhoto(c.name, f.path)
+                }
+                prefs.edit().putLong("wa_t_${c.id}", System.currentTimeMillis()).apply()
+                errors = 0
+            } catch (e: Exception) {
+                errors++
+                if (errors >= 3) { note = "واتساپ جواب نداد (${e.message}). بعداً دوباره ادامه بده."; break }
+            }
+            delay((2000..4000).random().toLong())
+        }
+        return process(contacts, found, note)
+    }
+}
