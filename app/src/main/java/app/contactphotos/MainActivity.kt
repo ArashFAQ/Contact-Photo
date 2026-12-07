@@ -5,8 +5,12 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.view.Gravity
@@ -86,6 +90,56 @@ class MainActivity : Activity() {
         btn("تلگرام") { openTelegram() }
         btn("واتساپ") { openWhatsApp() }
         btn("بررسی فنی یک مخاطب (عیب‌یابی)") { showDiag() }
+        btn("آپدیت برنامه (نسخه ${Updater.currentCode(this)})") { showUpdate() }
+    }
+
+    // ---------- in-app update ----------
+    private fun showUpdate() {
+        clear(); inTg = false
+        title("آپدیت برنامه")
+        label("نسخه فعلی: ${Updater.currentCode(this)}")
+        val st = label("در حال بررسی...")
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        holder.addView(box)
+        btn("بازگشت به منو") { showMenu() }
+        scope.launch {
+            try {
+                val info = Updater.latest()
+                val cur = Updater.currentCode(this@MainActivity)
+                if (info == null) {
+                    st.text = "نسخه‌ای پیدا نشد."
+                } else if (info.code <= cur) {
+                    st.text = "برنامه به‌روز است."
+                } else {
+                    st.text = "نسخه جدید: ${info.code}\nحجم: حدود ${info.size / 1_048_576} مگابایت"
+                    box.addView(Button(this@MainActivity).apply {
+                        text = "دانلود و نصب"
+                        setOnClickListener {
+                            if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+                                toast("اجازه نصب برنامه را به همین اپ بده و دوباره دکمه را بزن")
+                                startActivity(
+                                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+                                )
+                                return@setOnClickListener
+                            }
+                            isEnabled = false
+                            scope.launch {
+                                try {
+                                    val f = Updater.download(this@MainActivity, info) { p -> runOnUiThread { st.text = "در حال دانلود: $p%" } }
+                                    st.text = "دانلود تمام شد. صفحه نصب را تأیید کن."
+                                    Updater.install(this@MainActivity, f)
+                                } catch (e: Exception) {
+                                    st.text = "خطا: ${e.message}"
+                                    isEnabled = true
+                                }
+                            }
+                        }
+                    })
+                }
+            } catch (e: Exception) {
+                st.text = "خطا: ${e.message}"
+            }
+        }
     }
 
     // ---------- diagnostics ----------
