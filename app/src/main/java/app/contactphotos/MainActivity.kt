@@ -158,8 +158,13 @@ class MainActivity : Activity() {
             if (q.isEmpty()) return@btn
             if (!hasPerms()) { toast("اول دسترسی مخاطبین را بده"); requestPermissions(perms, 1); return@btn }
             scope.launch {
-                last = withContext(Dispatchers.IO) { ContactsHelper.dump(contentResolver, q) }
-                out.text = last
+                try {
+                    last = withContext(Dispatchers.IO) { ContactsHelper.dump(contentResolver, q) }
+                    out.text = last
+                } catch (e: Throwable) {
+                    last = "خطا: ${e.message}"
+                    out.text = last
+                }
             }
         }
         val img = ImageView(this).apply {
@@ -171,10 +176,15 @@ class MainActivity : Activity() {
             if (q.isEmpty()) return@btn
             if (!hasPerms()) { toast("اول دسترسی مخاطبین را بده"); requestPermissions(perms, 1); return@btn }
             scope.launch {
-                val r = withContext(Dispatchers.IO) { ContactsHelper.profileCardReport(contentResolver, q) }
-                last = r.text
-                out.text = r.text
-                img.setImageBitmap(r.bitmap)
+                try {
+                    val r = withContext(Dispatchers.IO) { ContactsHelper.profileCardReport(contentResolver, q) }
+                    last = r.text
+                    out.text = r.text
+                    img.setImageBitmap(r.bitmap)
+                } catch (e: Throwable) {
+                    last = "خطا: ${e.message}"
+                    out.text = last
+                }
             }
         }
         btn("کپی نتیجه") {
