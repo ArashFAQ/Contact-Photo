@@ -2,6 +2,7 @@ package app.contactphotos
 
 import android.content.ContentResolver
 import android.content.ContentUris
+import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -60,9 +61,17 @@ object ContactsHelper {
     }
 
     fun prepareJpeg(path: String): ByteArray? {
-        val bmp = BitmapFactory.decodeFile(path) ?: return null
+        var bmp = BitmapFactory.decodeFile(path) ?: return null
+        // Phone apps show a full-screen photo (e.g. on calls) only for big images,
+        // so scale small ones up to 1080 px. Android clamps to its own maximum.
+        val target = 1080
+        val m = maxOf(bmp.width, bmp.height)
+        if (m < target) {
+            val sc = target.toFloat() / m
+            bmp = Bitmap.createScaledBitmap(bmp, (bmp.width * sc).toInt(), (bmp.height * sc).toInt(), true)
+        }
         val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        bmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
         return out.toByteArray()
     }
 
@@ -87,4 +96,55 @@ object ContactsHelper {
     fun thumbFromUri(cr: ContentResolver, uri: String): Bitmap? = try {
         cr.openInputStream(Uri.parse(uri))?.use { BitmapFactory.decodeStream(it) }
     } catch (e: Exception) { null }
+
+    // ---------- diagnostics (read-only) ----------
+    private val dataCols = setOf(
+        "_id", "raw_contact_id", "mimetype", "is_read_only", "account_type", "account_name",
+        "data1", "data2", "data3", "data4", "data5", "data6", "data7", "data8", "data9",
+        "data10", "data11", "data12", "data13", "data14", "data15",
+        "sync1", "sync2", "sync3", "sync4"
+    )
+
+    private fun dumpTable(
+        cr: ContentResolver, uri: Uri, sel: String, args: Array<String>,
+        tag: String, onlyCols: Set<String>?, sb: StringBuilder
+    ) {
+        cr.query(uri, null, sel, args, null)?.use { c ->
+            while (c.moveToNext()) {
+                sb.append("[").append(tag).append("] ")
+                for (i in 0 until c.columnCount) {
+                    val col = c.getColumnName(i)
+                    if (onlyCols != null && col !in onlyCols) continue
+                    val v: String = when (c.getType(i)) {
+                        Cursor.FIELD_TYPE_NULL -> continue
+                        Cursor.FIELD_TYPE_BLOB -> "[blob ${c.getBlob(i)?.size ?: 0}B]"
+                        else -> c.getString(i) ?: continue
+                    }
+                    if (v.isEmpty()) continue
+                    sb.append(col).append("=").append(if (v.length > 80) v.take(80) + "..." else v).append("; ")
+                }
+                sb.append("\n")
+            }
+        }
+    }
+
+    /** Lists every stored field of up to 3 contacts matching the name. Changes nothing. */
+    fun dump(cr: ContentResolver, nameQuery: String): String {
+        val ids = mutableListOf<Pair<Long, String>>()
+        cr.query(
+            ContactsContract.Contacts.CONTENT_URI,
+            arrayOf(ContactsContract.Contacts._ID, ContactsContract.Contacts.DISPLAY_NAME),
+            "${ContactsContract.Contacts.DISPLAY_NAME} LIKE ?", arrayOf("%$nameQuery%"), null
+        )?.use { c -> while (c.moveToNext() && ids.size < 3) ids.add(c.getLong(0) to (c.getString(1) ?: "")) }
+        if (ids.isEmpty()) return "مخاطبی با این اسم پیدا نشد"
+        val sb = StringBuilder()
+        for ((id, name) in ids) {
+            sb.append("=== contact ").append(id).append(" : ").append(name).append("\n")
+            val a = arrayOf(id.toString())
+            dumpTable(cr, ContactsContract.Contacts.CONTENT_URI, "${ContactsContract.Contacts._ID}=?", a, "CONTACT", null, sb)
+            dumpTable(cr, ContactsContract.RawContacts.CONTENT_URI, "${ContactsContract.RawContacts.CONTACT_ID}=?", a, "RAW", null, sb)
+            dumpTable(cr, ContactsContract.Data.CONTENT_URI, "${ContactsContract.Data.CONTACT_ID}=?", a, "DATA", dataCols, sb)
+        }
+        return sb.toString()
+    }
 }

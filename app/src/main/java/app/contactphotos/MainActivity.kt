@@ -2,6 +2,9 @@ package app.contactphotos
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.os.Bundle
@@ -82,6 +85,38 @@ class MainActivity : Activity() {
         label("عکس پروفایل مخاطبین را از کدام برنامه بگیرم؟")
         btn("تلگرام") { openTelegram() }
         btn("واتساپ") { openWhatsApp() }
+        btn("بررسی فنی یک مخاطب (عیب‌یابی)") { showDiag() }
+    }
+
+    // ---------- diagnostics ----------
+    private fun showDiag() {
+        clear(); inTg = false
+        title("بررسی فنی مخاطب")
+        label("بخشی از اسم مخاطبی را بنویس که Calling Card دارد. اپ فقط می‌خواند و چیزی را تغییر نمی‌دهد.")
+        val nameE = edit("اسم مخاطب", InputType.TYPE_CLASS_TEXT)
+        val out = TextView(this).apply {
+            textSize = 11f; typeface = Typeface.MONOSPACE; setTextIsSelectable(true)
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+        }
+        var last = ""
+        btn("نمایش") {
+            val q = nameE.text.toString().trim()
+            if (q.isEmpty()) return@btn
+            if (!hasPerms()) { toast("اول دسترسی مخاطبین را بده"); requestPermissions(perms, 1); return@btn }
+            scope.launch {
+                last = withContext(Dispatchers.IO) { ContactsHelper.dump(contentResolver, q) }
+                out.text = last
+            }
+        }
+        btn("کپی نتیجه") {
+            if (last.isNotEmpty()) {
+                (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                    .setPrimaryClip(ClipData.newPlainText("dump", last))
+                toast("کپی شد")
+            }
+        }
+        holder.addView(out)
+        btn("بازگشت به منو") { showMenu() }
     }
 
     // ---------- Telegram: setup & login ----------

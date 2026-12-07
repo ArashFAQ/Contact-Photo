@@ -83,7 +83,15 @@ class TelegramClient(private val ctx: Context) {
                         val u = call(TdApi.GetUser(id)) as TdApi.User
                         val ph = u.profilePhoto
                         if (ph != null && u.phoneNumber.isNotEmpty()) {
-                            val f = call(TdApi.DownloadFile(ph.big.id, 1, 0, 0, true)) as TdApi.File
+                            // Prefer the largest size Telegram has; fall back to the 640px one.
+                            var fileId = ph.big.id
+                            try {
+                                val fi = call(TdApi.GetUserFullInfo(id)) as TdApi.UserFullInfo
+                                val best = fi.photo?.sizes?.maxByOrNull { it.width * it.height }
+                                if (best != null) fileId = best.photo.id
+                            } catch (_: Exception) {
+                            }
+                            val f = call(TdApi.DownloadFile(fileId, 1, 0, 0, true)) as TdApi.File
                             if (f.local.isDownloadingCompleted && f.local.path.isNotEmpty()) {
                                 val k = Phones.key(u.phoneNumber)
                                 if (k.length >= 7) result[k] = TgPhoto("${u.firstName} ${u.lastName}".trim(), f.local.path)
