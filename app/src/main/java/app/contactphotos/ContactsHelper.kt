@@ -1,6 +1,7 @@
 package app.contactphotos
 
 import android.content.ContentResolver
+import android.content.ContentValues
 import android.content.ContentUris
 import android.database.Cursor
 import android.graphics.Bitmap
@@ -212,5 +213,137 @@ object ContactsHelper {
             sb.append("خطا: ").append(e.javaClass.simpleName).append(": ").append(e.message)
         }
         return CardReport(sb.toString(), bmp)
+    }
+
+    // ---------- profile card experiments (guarded: only contacts named test / تست) ----------
+    private const val CARD_MIME = "vnd.sec.cursor.item/profile_card"
+
+    private fun findContacts(cr: ContentResolver, q: String, limit: Int): List<Pair<Long, String>> {
+        val ids = mutableListOf<Pair<Long, String>>()
+        cr.query(
+            ContactsContract.Contacts.CONTENT_URI,
+            arrayOf(ContactsContract.Contacts._ID, ContactsContract.Contacts.DISPLAY_NAME),
+            "${ContactsContract.Contacts.DISPLAY_NAME} LIKE ?", arrayOf("%$q%"), null
+        )?.use { c -> while (c.moveToNext() && ids.size < limit) ids.add(c.getLong(0) to (c.getString(1) ?: "")) }
+        return ids
+    }
+
+    private fun describeFile(cr: ContentResolver, fid: String): String = try {
+        val uri = Uri.parse("content://com.android.contacts/display_photo/$fid")
+        val afd = cr.openAssetFileDescriptor(uri, "r")
+        if (afd == null) "cannot open" else afd.use { a ->
+            val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            a.createInputStream().use { BitmapFactory.decodeStream(it, null, o) }
+            "${o.outWidth}x${o.outHeight} ${o.outMimeType} ${a.length} bytes"
+        }
+    } catch (e: Throwable) {
+        "error ${e.javaClass.simpleName}: ${e.message}"
+    }
+
+    /** What the file ids stored in data2 / data3 of the card row point to. */
+    fun cardFilesReport(cr: ContentResolver, q: String): String {
+        val sb = StringBuilder()
+        try {
+            val list = findContacts(cr, q, 3)
+            if (list.isEmpty()) return "مخاطبی با این اسم پیدا نشد"
+            for ((id, name) in list) {
+                sb.append("contact=").append(id).append(" ").append(name).append("\n")
+                var any = false
+                cr.query(
+                    ContactsContract.Data.CONTENT_URI, arrayOf("data2", "data3"),
+                    "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+                    arrayOf(id.toString(), CARD_MIME), null
+                )?.use { c ->
+                    while (c.moveToNext()) {
+                        any = true
+                        for (i in 0..1) {
+                            val fid = c.getString(i) ?: continue
+                            sb.append("file ").append(fid).append(": ").append(describeFile(cr, fid)).append("\n")
+                        }
+                    }
+                }
+                if (!any) sb.append("no profile card\n")
+                sb.append("\n")
+            }
+        } catch (e: Throwable) {
+            sb.append("خطا: ").append(e.javaClass.simpleName).append(": ").append(e.message)
+        }
+        return sb.toString()
+    }
+
+    private fun guardTarget(cr: ContentResolver, q: String): Pair<Long, String>? {
+        val list = findContacts(cr, q, 5)
+        if (list.size != 1) return null
+        val n = list[0].second
+        return if (n.contains("test", true) || n.contains("تست")) list[0] else null
+    }
+
+    private const val GUARD_MSG =
+        "برای ایمنی فقط روی یک مخاطب که اسمش test یا تست دارد کار می‌کنم و باید دقیقاً یک مخاطب با آن اسم باشد."
+
+    /** Writes a profile card (like Samsung's) from the test contact's own photo, then reads it back. */
+    fun createTestCard(cr: ContentResolver, q: String): String {
+        try {
+            val (id, name) = guardTarget(cr, q) ?: return GUARD_MSG
+            val raw = pickRawContact(cr, id) ?: return "مخاطب قابل نوشتن پیدا نشد"
+            val uri = ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, id)
+            val src = ContactsContract.Contacts.openContactPhotoInputStream(cr, uri, true)
+                ?.use { BitmapFactory.decodeStream(it) }
+                ?: return "این مخاطب عکس ندارد. اول یک عکس برایش بگذار."
+
+            // portrait crop with the same shape as the real cards (296 x 640)
+            val ratio = 296f / 640f
+            val w = src.width
+            val h = src.height
+            var cw = (h * ratio).toInt()
+            var ch = h
+            if (cw > w || cw < 8) { cw = w; ch = h }
+            val cx = (w - cw) / 2
+            val crop = Bitmap.createBitmap(src, cx, 0, cw, ch)
+            val small = Bitmap.createScaledBitmap(crop, 166, 360, true)
+            val out = ByteArrayOutputStream()
+            small.compress(Bitmap.CompressFormat.JPEG, 90, out)
+
+            val y0 = (ch * 0.197f).toInt()
+            val y1 = minOf(ch, y0 + cw - 1)
+            val json = "{\"crop_rect\":[$cx,0,${cx + cw},$ch],\"square_crop_rect\":[0,$y0,$cw,$y1]," +
+                    "\"name_color\":\"adaptive,-15509627\"}"
+
+            cr.delete(
+                ContactsContract.Data.CONTENT_URI,
+                "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+                arrayOf(id.toString(), CARD_MIME)
+            )
+            val v = ContentValues().apply {
+                put(ContactsContract.Data.RAW_CONTACT_ID, raw)
+                put(ContactsContract.Data.MIMETYPE, CARD_MIME)
+                put(ContactsContract.Data.DATA1, json)
+                put(ContactsContract.Data.DATA15, out.toByteArray())
+            }
+            val res = cr.insert(ContactsContract.Data.CONTENT_URI, v)
+            val sb = StringBuilder("insert result: ").append(res).append("\njson: ").append(json).append("\n\n")
+            sb.append(profileCardReport(cr, name).text)
+            cr.query(
+                ContactsContract.Contacts.CONTENT_URI, arrayOf("sec_profile_card_data_id"),
+                "${ContactsContract.Contacts._ID}=?", arrayOf(id.toString()), null
+            )?.use { c -> if (c.moveToFirst()) sb.append("\nsec_profile_card_data_id=").append(c.getString(0)) }
+            return sb.toString()
+        } catch (e: Throwable) {
+            return "خطا: ${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    fun removeTestCard(cr: ContentResolver, q: String): String {
+        return try {
+            val (id, _) = guardTarget(cr, q) ?: return GUARD_MSG
+            val n = cr.delete(
+                ContactsContract.Data.CONTENT_URI,
+                "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+                arrayOf(id.toString(), CARD_MIME)
+            )
+            "حذف شد: $n ردیف"
+        } catch (e: Throwable) {
+            "خطا: ${e.javaClass.simpleName}: ${e.message}"
+        }
     }
 }

@@ -77,7 +77,11 @@ class MainActivity : Activity() {
     }.also { holder.addView(it) }
 
     private fun btn(t: String, onClick: () -> Unit) = Button(this).apply {
-        text = t; setOnClickListener { onClick() }
+        text = t
+        setOnClickListener {
+            prefs.edit().putString("last_step", t).apply()
+            onClick()
+        }
     }.also { holder.addView(it) }
 
     private fun showMsg(t: String) { clear(); label(t) }
@@ -86,6 +90,21 @@ class MainActivity : Activity() {
     private fun showMenu() {
         clear(); inTg = false
         title("عکس مخاطب‌ها")
+        val crashFile = File(filesDir, "last_crash.txt")
+        if (crashFile.exists()) {
+            val txt = crashFile.readText()
+            label("اپ دفعه قبل به‌خاطر یک خطا بسته شد. متن خطا:")
+            holder.addView(TextView(this).apply {
+                text = txt.take(3500); textSize = 10f; typeface = Typeface.MONOSPACE
+                setTextIsSelectable(true); layoutDirection = View.LAYOUT_DIRECTION_LTR
+            })
+            btn("کپی متن خطا") {
+                (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                    .setPrimaryClip(ClipData.newPlainText("crash", txt))
+                toast("کپی شد")
+            }
+            btn("پاک کردن این پیام") { crashFile.delete(); showMenu() }
+        }
         label("عکس پروفایل مخاطبین را از کدام برنامه بگیرم؟")
         btn("تلگرام") { openTelegram() }
         btn("واتساپ") { openWhatsApp() }
@@ -187,6 +206,24 @@ class MainActivity : Activity() {
                 }
             }
         }
+        fun go(block: (String) -> String) {
+            val q = nameE.text.toString().trim()
+            if (q.isEmpty()) return
+            if (!hasPerms()) { toast("اول دسترسی مخاطبین را بده"); requestPermissions(perms, 1); return }
+            scope.launch {
+                try {
+                    last = withContext(Dispatchers.IO) { block(q) }
+                    out.text = last
+                    img.setImageDrawable(null)
+                } catch (e: Throwable) {
+                    last = "خطا: ${e.message}"
+                    out.text = last
+                }
+            }
+        }
+        btn("بررسی فایل‌های عکس کارت") { go { ContactsHelper.cardFilesReport(contentResolver, it) } }
+        btn("ساخت کارت آزمایشی (فقط مخاطب test)") { go { ContactsHelper.createTestCard(contentResolver, it) } }
+        btn("حذف کارت آزمایشی") { go { ContactsHelper.removeTestCard(contentResolver, it) } }
         btn("کپی نتیجه") {
             if (last.isNotEmpty()) {
                 (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
