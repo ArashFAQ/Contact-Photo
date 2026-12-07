@@ -20,8 +20,10 @@ jobs:
 
       - name: Install NDK
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "ndk;26.3.11579264"
+          SDKM=$(find "$ANDROID_HOME" -name sdkmanager -type f | head -n 1)
+          echo "sdkmanager is at: $SDKM"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;26.3.11579264"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
 
       - name: Build WhatsApp library (Go)
