@@ -6,6 +6,8 @@ import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Base64
+import java.security.MessageDigest
 import android.provider.ContactsContract
 import android.provider.ContactsContract.CommonDataKinds.Phone
 import java.io.ByteArrayOutputStream
@@ -111,6 +113,9 @@ object ContactsHelper {
     ) {
         cr.query(uri, null, sel, args, null)?.use { c ->
             while (c.moveToNext()) {
+                val mimeIdx = c.getColumnIndex("mimetype")
+                val mime = if (mimeIdx >= 0) (c.getString(mimeIdx) ?: "") else ""
+                val limit = if (mime.contains("card")) 3000 else 80
                 sb.append("[").append(tag).append("] ")
                 for (i in 0 until c.columnCount) {
                     val col = c.getColumnName(i)
@@ -121,7 +126,7 @@ object ContactsHelper {
                         else -> c.getString(i) ?: continue
                     }
                     if (v.isEmpty()) continue
-                    sb.append(col).append("=").append(if (v.length > 80) v.take(80) + "..." else v).append("; ")
+                    sb.append(col).append("=").append(if (v.length > limit) v.take(limit) + "..." else v).append("; ")
                 }
                 sb.append("\n")
             }
@@ -146,5 +151,44 @@ object ContactsHelper {
             dumpTable(cr, ContactsContract.Data.CONTENT_URI, "${ContactsContract.Data.CONTACT_ID}=?", a, "DATA", dataCols, sb)
         }
         return sb.toString()
+    }
+
+    class CardReport(val text: String, val bitmap: Bitmap?)
+
+    /** Full details of the Samsung profile_card row (read-only). */
+    fun profileCardReport(cr: ContentResolver, nameQuery: String): CardReport {
+        val cols = arrayOf("contact_id", "raw_contact_id", "_id", "is_read_only", "display_name",
+            "data1", "data2", "data3", "data14", "data15")
+        val sb = StringBuilder()
+        var bmp: Bitmap? = null
+        cr.query(
+            ContactsContract.Data.CONTENT_URI, cols,
+            "mimetype=? AND display_name LIKE ?",
+            arrayOf("vnd.sec.cursor.item/profile_card", "%$nameQuery%"), null
+        )?.use { c ->
+            while (c.moveToNext()) {
+                sb.append("contact=").append(c.getString(0)).append(" raw=").append(c.getString(1))
+                    .append(" row=").append(c.getString(2)).append(" readonly=").append(c.getString(3))
+                    .append(" name=").append(c.getString(4)).append("\n")
+                sb.append("data1 (full): ").append(c.getString(5)).append("\n")
+                sb.append("data2=").append(c.getString(6)).append(" data3=").append(c.getString(7))
+                    .append(" data14=").append(c.getString(8)).append("\n")
+                val blob = c.getBlob(9)
+                if (blob == null) {
+                    sb.append("blob: none\n")
+                } else {
+                    val head = blob.take(8).joinToString(" ") { "%02x".format(it) }
+                    val b = BitmapFactory.decodeByteArray(blob, 0, blob.size)
+                    val sha = Base64.encodeToString(MessageDigest.getInstance("SHA-1").digest(blob), Base64.NO_WRAP)
+                    sb.append("blob: ").append(blob.size).append(" bytes, head=").append(head)
+                        .append(", image=").append(if (b != null) "${b.width}x${b.height}" else "not decodable")
+                        .append(", sha1=").append(sha).append("\n")
+                    if (bmp == null) bmp = b
+                }
+                sb.append("\n")
+            }
+        }
+        if (sb.isEmpty()) sb.append("هیچ مخاطبی با این اسم کارت پروفایل ندارد")
+        return CardReport(sb.toString(), bmp)
     }
 }

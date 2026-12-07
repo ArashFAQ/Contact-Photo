@@ -108,6 +108,21 @@ class MainActivity : Activity() {
                 out.text = last
             }
         }
+        val img = ImageView(this).apply {
+            adjustViewBounds = true
+            layoutParams = LinearLayout.LayoutParams(dp(220), LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        btn("گزارش کارت پروفایل (کامل)") {
+            val q = nameE.text.toString().trim()
+            if (q.isEmpty()) return@btn
+            if (!hasPerms()) { toast("اول دسترسی مخاطبین را بده"); requestPermissions(perms, 1); return@btn }
+            scope.launch {
+                val r = withContext(Dispatchers.IO) { ContactsHelper.profileCardReport(contentResolver, q) }
+                last = r.text
+                out.text = r.text
+                img.setImageBitmap(r.bitmap)
+            }
+        }
         btn("کپی نتیجه") {
             if (last.isNotEmpty()) {
                 (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
@@ -116,6 +131,7 @@ class MainActivity : Activity() {
             }
         }
         holder.addView(out)
+        holder.addView(img)
         btn("بازگشت به منو") { showMenu() }
     }
 
