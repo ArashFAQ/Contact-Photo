@@ -2,8 +2,7 @@ package app.contactphotos
 
 import android.content.Context
 import app.contactphotos.wabridge.WaSession
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.*
 import java.io.File
 
 class WaClient(private val ctx: Context) {
@@ -24,11 +23,19 @@ class WaClient(private val ctx: Context) {
     }
 
     /** Returns the 8-character pairing code to type in WhatsApp > Linked devices. */
-    suspend fun pair(phone: String): String = withContext(Dispatchers.IO) {
+    suspend fun pair(phone: String): String {
         val s = session!!
-        s.connect()
-        s.waitConnected(20L)
-        s.pairPhone(phone)
+        // Own scope: the Go call cannot be interrupted, so the timeout must not wait for it.
+        val job = CoroutineScope(Dispatchers.IO).async {
+            s.connect()
+            s.waitConnected(20L)
+            s.pairPhone(phone)
+        }
+        try {
+            return withTimeout(90_000L) { job.await() }
+        } catch (e: TimeoutCancellationException) {
+            throw Exception("اتصال به واتساپ برقرار نشد (زمان تمام شد). VPN را روشن کن و دوباره امتحان کن.")
+        }
     }
 
     /** digits-only query number -> jid, only for numbers that are on WhatsApp. */

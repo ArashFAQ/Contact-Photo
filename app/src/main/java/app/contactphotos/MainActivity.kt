@@ -294,7 +294,7 @@ class MainActivity : Activity() {
         btn("دریافت کد اتصال") {
             val ph = phoneE.text.toString().trim()
             if (ph.isEmpty()) return@btn
-            status?.text = "در حال اتصال..."
+            status?.text = "در حال اتصال به واتساپ (تا ۹۰ ثانیه صبر کن)..."
             scope.launch {
                 try {
                     val code = wa.pair(ph)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,21 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
+
+// Go's built-in DNS resolver does not work on Android (no /etc/resolv.conf),
+// so point it at public DNS servers explicitly.
+func init() {
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 5 * time.Second}
+			if c, err := d.DialContext(ctx, network, "8.8.8.8:53"); err == nil {
+				return c, nil
+			}
+			return d.DialContext(ctx, network, "1.1.1.1:53")
+		},
+	}
+}
 
 type WaSession struct {
 	cli *whatsmeow.Client
