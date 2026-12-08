@@ -282,6 +282,41 @@ object ContactsHelper {
         "برای ایمنی فقط روی یک مخاطب که اسمش test یا تست دارد کار می‌کنم و باید دقیقاً یک مخاطب با آن اسم باشد."
 
     /** Writes a profile card (like Samsung's) from the test contact's own photo, then reads it back. */
+    /** Stores a JPEG in the photo store through a throw-away local contact. Returns (tempRawId, fileId). */
+    private fun storePhotoFile(cr: ContentResolver, jpeg: ByteArray): Pair<Long, Long>? {
+        val rawUri = cr.insert(ContactsContract.RawContacts.CONTENT_URI, ContentValues().apply {
+            putNull(ContactsContract.RawContacts.ACCOUNT_TYPE)
+            putNull(ContactsContract.RawContacts.ACCOUNT_NAME)
+        }) ?: return null
+        val rawId = ContentUris.parseId(rawUri)
+        val dv = ContentValues().apply {
+            put(ContactsContract.Data.RAW_CONTACT_ID, rawId)
+            put(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Photo.CONTENT_ITEM_TYPE)
+            put(ContactsContract.CommonDataKinds.Photo.PHOTO, jpeg)
+        }
+        val du = cr.insert(ContactsContract.Data.CONTENT_URI, dv)
+        var fileId: Long? = null
+        if (du != null) {
+            cr.query(du, arrayOf(ContactsContract.Data.DATA14), null, null, null)?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) fileId = c.getLong(0)
+            }
+        }
+        if (fileId == null) {
+            try { cr.delete(ContentUris.withAppendedId(ContactsContract.RawContacts.CONTENT_URI, rawId), null, null) } catch (_: Throwable) {}
+            return null
+        }
+        return rawId to fileId!!
+    }
+
+    private fun fileInfo(cr: ContentResolver, id: Long): String = try {
+        cr.openInputStream(Uri.parse("content://com.android.contacts/display_photo/$id"))?.use { st ->
+            val bytes = st.readBytes()
+            val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+            "${o.outWidth}x${o.outHeight}, ${bytes.size} bytes"
+        } ?: "missing"
+    } catch (e: Throwable) { "missing" }
+
     fun createTestCard(cr: ContentResolver, q: String): String {
         try {
             val (id, name) = guardTarget(cr, q) ?: return GUARD_MSG
@@ -309,14 +344,32 @@ object ContactsHelper {
                 "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
                 arrayOf(id.toString(), CARD_MIME)
             )
+            // Samsung cards point at two photo files kept in the contacts photo store:
+            // data2 = the 296x640 card crop, data3 = the whole photo scaled to 640 px tall.
+            val cropBytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, 92, it) }.toByteArray()
+            val fullBytes = ByteArrayOutputStream().also { scaled.compress(Bitmap.CompressFormat.JPEG, 92, it) }.toByteArray()
+            val a = storePhotoFile(cr, cropBytes)
+            val b = storePhotoFile(cr, fullBytes)
+            val sha = Base64.encodeToString(MessageDigest.getInstance("SHA-1").digest(fullBytes), Base64.NO_WRAP)
             val v = ContentValues().apply {
                 put(ContactsContract.Data.RAW_CONTACT_ID, raw)
                 put(ContactsContract.Data.MIMETYPE, CARD_MIME)
                 put(ContactsContract.Data.DATA1, json)
+                if (a != null && b != null) {
+                    put(ContactsContract.Data.DATA2, a.second)
+                    put(ContactsContract.Data.DATA3, b.second)
+                }
+                put(ContactsContract.Data.DATA14, sha)
                 put(ContactsContract.Data.DATA15, out.toByteArray())
             }
             val res = cr.insert(ContactsContract.Data.CONTENT_URI, v)
-            val sb = StringBuilder("insert result: ").append(res).append("\njson: ").append(json).append("\n\n")
+            // remove the temporary helper contacts (the card now points at their photo files)
+            for (t in listOfNotNull(a?.first, b?.first)) {
+                try { cr.delete(ContentUris.withAppendedId(ContactsContract.RawContacts.CONTENT_URI, t), null, null) } catch (_: Throwable) {}
+            }
+            val sb = StringBuilder("insert result: ").append(res).append("\njson: ").append(json).append("\n")
+            sb.append("photo files: data2=").append(a?.second).append(" (").append(a?.second?.let { fileInfo(cr, it) }).append(")")
+                .append(", data3=").append(b?.second).append(" (").append(b?.second?.let { fileInfo(cr, it) }).append(")\n\n")
             sb.append(profileCardReport(cr, name).text)
             cr.query(
                 ContactsContract.Contacts.CONTENT_URI, arrayOf("sec_profile_card_data_id"),
