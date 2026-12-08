@@ -22,10 +22,14 @@ import org.drinkless.tdlib.TdApi
 import java.io.File
 import java.security.MessageDigest
 
-class Conflict(val contact: PhoneContact, val photo: TgPhoto, val hash: String)
+class Conflict(
+    val contact: PhoneContact, val photo: TgPhoto, val hash: String,
+    val photoConflict: Boolean, val cardConflict: Boolean
+)
 class SyncResult(
     val total: Int, val matched: Int, val added: Int, val failed: Int,
-    val conflicts: List<Conflict>, val note: String? = null
+    val conflicts: List<Conflict>, val note: String? = null,
+    val cardsAdded: Int = 0, val cardsFailed: Int = 0
 )
 
 class MainActivity : Activity() {
@@ -106,6 +110,11 @@ class MainActivity : Activity() {
             btn("پاک کردن این پیام") { crashFile.delete(); showMenu() }
         }
         label("عکس پروفایل مخاطبین را از کدام برنامه بگیرم؟")
+        holder.addView(CheckBox(this).apply {
+            text = "کارت تمام‌صفحه هم ساخته شود (فقط گوشی سامسونگ)"
+            isChecked = prefs.getBoolean("make_card", true)
+            setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean("make_card", v).apply() }
+        })
         btn("تلگرام") { openTelegram() }
         btn("واتساپ") { openWhatsApp() }
         btn("بررسی فنی یک مخاطب (عیب‌یابی)") { showDiag() }
@@ -343,28 +352,44 @@ class MainActivity : Activity() {
     // ---------- shared: apply / review ----------
     private fun process(contacts: List<PhoneContact>, found: Map<Long, TgPhoto>, note: String? = null): SyncResult {
         val cr = contentResolver
-        var added = 0; var failed = 0; var matched = 0
+        val makeCard = prefs.getBoolean("make_card", true)
+        val cardIds: Set<Long> = if (makeCard) ContactsHelper.contactsWithCard(cr) else emptySet()
+        var added = 0; var failed = 0; var matched = 0; var cardsAdded = 0; var cardsFailed = 0
         val conflicts = mutableListOf<Conflict>()
         for (c in contacts) {
             val p = found[c.id] ?: continue
             matched++
             val hash = md5(File(p.path).readBytes())
+            var photoConf = false
+            var cardConf = false
             if (c.photoUri == null) {
                 val jpeg = ContactsHelper.prepareJpeg(p.path)
                 if (jpeg != null && ContactsHelper.writePhoto(cr, c.id, jpeg)) {
                     added++; prefs.edit().putString("h_${c.id}", hash).apply()
                 } else failed++
             } else if (prefs.getString("h_${c.id}", null) != hash) {
-                conflicts.add(Conflict(c, p, hash))
+                photoConf = true
             }
+            if (makeCard) {
+                if (c.id !in cardIds) {
+                    if (ContactsHelper.writeCard(cr, c.id, p.path, false)) {
+                        cardsAdded++; prefs.edit().putString("c_${c.id}", hash).apply()
+                    } else cardsFailed++
+                } else if (prefs.getString("c_${c.id}", null) != hash) {
+                    cardConf = true
+                }
+            }
+            if (photoConf || cardConf) conflicts.add(Conflict(c, p, hash, photoConf, cardConf))
         }
-        return SyncResult(contacts.size, matched, added, failed, conflicts, note)
+        return SyncResult(contacts.size, matched, added, failed, conflicts, note, cardsAdded, cardsFailed)
     }
 
     private fun finish(r: SyncResult) {
         val summary = "مخاطبین گوشی: ${r.total}\nعکس پیدا شده: ${r.matched}\n" +
                 "عکس خودکار اضافه شد: ${r.added}" +
                 (if (r.failed > 0) "\nناموفق: ${r.failed}" else "") +
+                (if (prefs.getBoolean("make_card", true)) "\nکارت تمام‌صفحه ساخته شد: ${r.cardsAdded}" else "") +
+                (if (r.cardsFailed > 0) "\nکارت ناموفق: ${r.cardsFailed}" else "") +
                 (if (r.note != null) "\n${r.note}" else "")
         if (r.conflicts.isEmpty()) goHome(summary) else showReview(r.conflicts, summary)
     }
@@ -374,52 +399,87 @@ class MainActivity : Activity() {
     private fun md5(b: ByteArray) =
         MessageDigest.getInstance("MD5").digest(b).joinToString("") { "%02x".format(it) }
 
+    private fun compareRow(
+        labelText: String, cb: CheckBox,
+        loadCur: () -> android.graphics.Bitmap?, loadNew: () -> android.graphics.Bitmap?
+    ) {
+        val cur = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(72), dp(72)); scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        val nw = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(72), dp(72)); scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        val arrow = TextView(this).apply { text = "←"; textSize = 20f; setPadding(dp(8), 0, dp(8), 0) }
+        val lbl = TextView(this).apply { text = labelText; setPadding(dp(8), 0, 0, 0) }
+        holder.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
+            addView(cb); addView(cur); addView(arrow); addView(nw); addView(lbl)
+        })
+        scope.launch {
+            val (a, b) = withContext(Dispatchers.IO) { loadCur() to loadNew() }
+            if (a != null) cur.setImageBitmap(a)
+            if (b != null) nw.setImageBitmap(b)
+        }
+    }
+
     private fun showReview(conflicts: List<Conflict>, summary: String) {
         clear()
-        title("این مخاطبین از قبل عکس دارند")
+        title("جایگزین شود؟")
         label(summary)
-        label("هر کدام را که می‌خواهی عکسش عوض شود تیک بزن. (راست: عکس فعلی، چپ: عکس جدید)")
-        val checks = mutableListOf<Pair<CheckBox, Conflict>>()
-        btn("انتخاب همه") { val all = checks.any { !it.first.isChecked }; checks.forEach { it.first.isChecked = all } }
+        label("هر مورد را که می‌خواهی عوض شود تیک بزن. (راست: فعلی، چپ: جدید)")
+        val photoChecks = mutableListOf<Pair<CheckBox, Conflict>>()
+        val cardChecks = mutableListOf<Pair<CheckBox, Conflict>>()
+        btn("انتخاب همه") {
+            val all = (photoChecks + cardChecks).any { !it.first.isChecked }
+            (photoChecks + cardChecks).forEach { it.first.isChecked = all }
+        }
         btn("اعمال انتخاب‌شده‌ها") {
-            val selected = checks.filter { it.first.isChecked }.map { it.second }
-            if (selected.isEmpty()) { goHome(summary + "\nچیزی جایگزین نشد."); return@btn }
+            val selPhoto = photoChecks.filter { it.first.isChecked }.map { it.second }
+            val selCard = cardChecks.filter { it.first.isChecked }.map { it.second }
+            if (selPhoto.isEmpty() && selCard.isEmpty()) { goHome(summary + "\nچیزی جایگزین نشد."); return@btn }
             scope.launch {
-                var ok = 0; var bad = 0
+                var ok = 0; var bad = 0; var cok = 0; var cbad = 0
                 withContext(Dispatchers.IO) {
-                    for (c in selected) {
+                    for (c in selPhoto) {
                         val jpeg = ContactsHelper.prepareJpeg(c.photo.path)
                         if (jpeg != null && ContactsHelper.writePhoto(contentResolver, c.contact.id, jpeg)) {
                             ok++; prefs.edit().putString("h_${c.contact.id}", c.hash).apply()
                         } else bad++
                     }
+                    for (c in selCard) {
+                        if (ContactsHelper.writeCard(contentResolver, c.contact.id, c.photo.path, true)) {
+                            cok++; prefs.edit().putString("c_${c.contact.id}", c.hash).apply()
+                        } else cbad++
+                    }
                 }
-                goHome(summary + "\nجایگزین شد: $ok" + (if (bad > 0) "\nناموفق: $bad" else ""))
+                goHome(
+                    summary + "\nعکس دایره‌ای جایگزین شد: $ok" + (if (bad > 0) " (ناموفق: $bad)" else "") +
+                            "\nکارت جایگزین شد: $cok" + (if (cbad > 0) " (ناموفق: $cbad)" else "")
+                )
             }
         }
         for (c in conflicts) {
-            val cb = CheckBox(this)
-            checks.add(cb to c)
-            val cur = ImageView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(72), dp(72)); scaleType = ImageView.ScaleType.CENTER_CROP
-            }
-            val nw = ImageView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(72), dp(72)); scaleType = ImageView.ScaleType.CENTER_CROP
-            }
-            val arrow = TextView(this).apply { text = "←"; textSize = 20f; setPadding(dp(8), 0, dp(8), 0) }
-            val name = TextView(this).apply { text = c.contact.name; setPadding(dp(8), 0, 0, 0) }
-            holder.addView(LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(8), 0, dp(8))
-                addView(cb); addView(cur); addView(arrow); addView(nw); addView(name)
+            holder.addView(TextView(this).apply {
+                text = c.contact.name; textSize = 16f; setPadding(0, dp(12), 0, dp(2))
             })
-            scope.launch {
-                val (a, b) = withContext(Dispatchers.IO) {
-                    ContactsHelper.thumbFromUri(contentResolver, c.contact.photoUri!!) to
-                            ContactsHelper.thumbFromFile(c.photo.path)
-                }
-                if (a != null) cur.setImageBitmap(a)
-                if (b != null) nw.setImageBitmap(b)
+            if (c.photoConflict) {
+                val cb = CheckBox(this)
+                photoChecks.add(cb to c)
+                compareRow(
+                    "عکس دایره‌ای", cb,
+                    { ContactsHelper.thumbFromUri(contentResolver, c.contact.photoUri!!) },
+                    { ContactsHelper.thumbFromFile(c.photo.path) }
+                )
+            }
+            if (c.cardConflict) {
+                val cb = CheckBox(this)
+                cardChecks.add(cb to c)
+                compareRow(
+                    "کارت تمام‌صفحه", cb,
+                    { ContactsHelper.cardThumb(contentResolver, c.contact.id) },
+                    { ContactsHelper.thumbFromFile(c.photo.path) }
+                )
             }
         }
     }

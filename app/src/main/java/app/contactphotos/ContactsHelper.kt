@@ -282,6 +282,82 @@ object ContactsHelper {
         "برای ایمنی فقط روی یک مخاطب که اسمش test یا تست دارد کار می‌کنم و باید دقیقاً یک مخاطب با آن اسم باشد."
 
     /** Writes a profile card (like Samsung's) from the test contact's own photo, then reads it back. */
+    // ---------- full-screen card (Samsung) used by the sync ----------
+    fun contactsWithCard(cr: ContentResolver): Set<Long> {
+        val set = HashSet<Long>()
+        try {
+            cr.query(
+                ContactsContract.Data.CONTENT_URI, arrayOf(ContactsContract.Data.CONTACT_ID),
+                "${ContactsContract.Data.MIMETYPE}=?", arrayOf(CARD_MIME), null
+            )?.use { c -> while (c.moveToNext()) set.add(c.getLong(0)) }
+        } catch (_: Throwable) {
+        }
+        return set
+    }
+
+    fun cardThumb(cr: ContentResolver, contactId: Long): Bitmap? = try {
+        cr.query(
+            ContactsContract.Data.CONTENT_URI, arrayOf(ContactsContract.Data.DATA15),
+            "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+            arrayOf(contactId.toString(), CARD_MIME), null
+        )?.use { c ->
+            if (c.moveToFirst()) c.getBlob(0)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) } else null
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** Builds a Samsung profile card from the image file. replace=true removes an existing card first. */
+    fun writeCard(cr: ContentResolver, contactId: Long, path: String, replace: Boolean): Boolean {
+        var tempA: Long? = null
+        var tempB: Long? = null
+        try {
+            val raw = pickRawContact(cr, contactId) ?: return false
+            val src = BitmapFactory.decodeFile(path) ?: return false
+            // Same geometry as Samsung's own cards: 640 px tall, 296 x 640 portrait crop, 166 x 360 thumbnail.
+            val sw = maxOf(1, Math.round(src.width * 640f / src.height))
+            val scaled = Bitmap.createScaledBitmap(src, sw, 640, true)
+            val cw = minOf(296, sw)
+            val cx = (sw - cw) / 2
+            val crop = Bitmap.createBitmap(scaled, cx, 0, cw, 640)
+            val small = Bitmap.createScaledBitmap(crop, 166, 360, true)
+            val thumb = ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, 90, it) }.toByteArray()
+            val json = "{\"crop_rect\":[$cx,0,${cx + cw},640],\"square_crop_rect\":[0,126,$cw,${126 + cw - 1}]," +
+                    "\"name_color\":\"adaptive,-15509627\"}"
+            val cropBytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, 92, it) }.toByteArray()
+            val fullBytes = ByteArrayOutputStream().also { scaled.compress(Bitmap.CompressFormat.JPEG, 92, it) }.toByteArray()
+            val a = storePhotoFile(cr, cropBytes)
+            tempA = a?.first
+            val b = storePhotoFile(cr, fullBytes)
+            tempB = b?.first
+            if (a == null || b == null) return false
+            val sha = Base64.encodeToString(MessageDigest.getInstance("SHA-1").digest(fullBytes), Base64.NO_WRAP)
+            if (replace) {
+                cr.delete(
+                    ContactsContract.Data.CONTENT_URI,
+                    "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+                    arrayOf(contactId.toString(), CARD_MIME)
+                )
+            }
+            val v = ContentValues().apply {
+                put(ContactsContract.Data.RAW_CONTACT_ID, raw)
+                put(ContactsContract.Data.MIMETYPE, CARD_MIME)
+                put(ContactsContract.Data.DATA1, json)
+                put(ContactsContract.Data.DATA2, a.second)
+                put(ContactsContract.Data.DATA3, b.second)
+                put(ContactsContract.Data.DATA14, sha)
+                put(ContactsContract.Data.DATA15, thumb)
+            }
+            return cr.insert(ContactsContract.Data.CONTENT_URI, v) != null
+        } catch (e: Throwable) {
+            return false
+        } finally {
+            for (t in listOfNotNull(tempA, tempB)) {
+                try { cr.delete(ContentUris.withAppendedId(ContactsContract.RawContacts.CONTENT_URI, t), null, null) } catch (_: Throwable) {}
+            }
+        }
+    }
+
     /** Stores a JPEG in the photo store through a throw-away local contact. Returns (tempRawId, fileId). */
     private fun storePhotoFile(cr: ContentResolver, jpeg: ByteArray): Pair<Long, Long>? {
         val rawUri = cr.insert(ContactsContract.RawContacts.CONTENT_URI, ContentValues().apply {
