@@ -291,22 +291,17 @@ object ContactsHelper {
                 ?.use { BitmapFactory.decodeStream(it) }
                 ?: return "این مخاطب عکس ندارد. اول یک عکس برایش بگذار."
 
-            // portrait crop with the same shape as the real cards (296 x 640)
-            val ratio = 296f / 640f
-            val w = src.width
-            val h = src.height
-            var cw = (h * ratio).toInt()
-            var ch = h
-            if (cw > w || cw < 8) { cw = w; ch = h }
-            val cx = (w - cw) / 2
-            val crop = Bitmap.createBitmap(src, cx, 0, cw, ch)
+            // Same geometry as Samsung's own cards: photo scaled to 640 px tall,
+            // a 296 x 640 portrait crop of it, and a 166 x 360 thumbnail of that crop.
+            val sw = maxOf(1, Math.round(src.width * 640f / src.height))
+            val scaled = Bitmap.createScaledBitmap(src, sw, 640, true)
+            val cw = minOf(296, sw)
+            val cx = (sw - cw) / 2
+            val crop = Bitmap.createBitmap(scaled, cx, 0, cw, 640)
             val small = Bitmap.createScaledBitmap(crop, 166, 360, true)
             val out = ByteArrayOutputStream()
             small.compress(Bitmap.CompressFormat.JPEG, 90, out)
-
-            val y0 = (ch * 0.197f).toInt()
-            val y1 = minOf(ch, y0 + cw - 1)
-            val json = "{\"crop_rect\":[$cx,0,${cx + cw},$ch],\"square_crop_rect\":[0,$y0,$cw,$y1]," +
+            val json = "{\"crop_rect\":[$cx,0,${cx + cw},640],\"square_crop_rect\":[0,126,$cw,${126 + cw - 1}]," +
                     "\"name_color\":\"adaptive,-15509627\"}"
 
             cr.delete(
