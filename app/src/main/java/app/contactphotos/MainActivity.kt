@@ -52,7 +52,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(48), dp(16), dp(24))
         }
-        setContentView(ScrollView(this).apply { addView(holder) })
+        setContentView(ScrollView(this).apply { setBackgroundColor(0xFFF4F7F9.toInt()); addView(holder) })
         tg = TelegramClient(applicationContext)
         wa = WaClient(applicationContext)
         if (!hasPerms()) requestPermissions(perms, 1)
@@ -69,12 +69,50 @@ class MainActivity : Activity() {
     private fun clear() { holder.removeAllViews(); status = null }
 
     private fun title(t: String) = TextView(this).apply {
-        text = t; textSize = 20f; setPadding(0, 0, 0, dp(12))
+        text = t; textSize = 22f; typeface = Typeface.DEFAULT_BOLD; setPadding(0, dp(4), 0, dp(12))
     }.also { holder.addView(it) }
 
     private fun label(t: String) = TextView(this).apply {
         text = t; textSize = 15f; setPadding(0, dp(4), 0, dp(4))
     }.also { holder.addView(it) }
+
+    private fun headerIcon(res: Int, sizeDp: Int = 72) {
+        holder.addView(ImageView(this).apply {
+            setImageResource(res)
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(8)
+            }
+        })
+    }
+
+    private fun menuCard(icon: Int, titleText: String, sub: String, onClick: () -> Unit) {
+        val iv = ImageView(this).apply {
+            setImageResource(icon)
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
+        }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), 0, dp(14), 0)
+            addView(TextView(this@MainActivity).apply { text = titleText; textSize = 18f; typeface = Typeface.DEFAULT_BOLD })
+            addView(TextView(this@MainActivity).apply { text = sub; textSize = 13f; setTextColor(0xFF607D8B.toInt()) })
+        }
+        holder.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = GradientDrawable().apply {
+                setColor(Color.WHITE); cornerRadius = dp(18).toFloat(); setStroke(dp(1), 0xFFDDE3E8.toInt())
+            }
+            addView(iv); addView(col)
+            setOnClickListener {
+                prefs.edit().putString("last_step", titleText).apply()
+                onClick()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(6), 0, dp(6)) }
+        })
+    }
 
     private fun edit(h: String, type: Int, value: String = "") = EditText(this).apply {
         hint = h; inputType = type; setText(value); setSingleLine()
@@ -82,6 +120,18 @@ class MainActivity : Activity() {
 
     private fun btn(t: String, onClick: () -> Unit) = Button(this).apply {
         text = t
+        setAllCaps(false)
+        textSize = 16f
+        val neutral = t.startsWith("بازگشت") || t.startsWith("پاک")
+        setTextColor(if (neutral) 0xFF37474F.toInt() else Color.WHITE)
+        background = GradientDrawable().apply {
+            setColor(if (neutral) 0xFFE3E8EC.toInt() else 0xFF0E7C86.toInt())
+            cornerRadius = dp(14).toFloat()
+        }
+        minHeight = dp(52)
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { setMargins(0, dp(6), 0, dp(6)) }
         setOnClickListener {
             prefs.edit().putString("last_step", t).apply()
             onClick()
@@ -93,6 +143,7 @@ class MainActivity : Activity() {
     // ---------- main menu ----------
     private fun showMenu() {
         clear(); inTg = false
+        headerIcon(R.drawable.ic_logo, 96)
         title("عکس مخاطب‌ها")
         val crashFile = File(filesDir, "last_crash.txt")
         if (crashFile.exists()) {
@@ -115,10 +166,10 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("make_card", true)
             setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean("make_card", v).apply() }
         })
-        btn("تلگرام") { openTelegram() }
-        btn("واتساپ") { openWhatsApp() }
-        btn("بررسی فنی یک مخاطب (عیب‌یابی)") { showDiag() }
-        btn("آپدیت برنامه (نسخه ${Updater.currentCode(this)})") { showUpdate() }
+        menuCard(R.drawable.ic_telegram, "تلگرام", "گرفتن عکس مخاطبین از تلگرام") { openTelegram() }
+        menuCard(R.drawable.ic_whatsapp, "واتساپ", "گرفتن عکس مخاطبین از واتساپ") { openWhatsApp() }
+        menuCard(R.drawable.ic_update, "آپدیت برنامه", "نسخه فعلی: ${Updater.currentCode(this)}") { showUpdate() }
+        menuCard(R.drawable.ic_tool, "بررسی فنی", "عیب‌یابی یک مخاطب و کارت تمام‌صفحه") { showDiag() }
     }
 
     // ---------- in-app update ----------
@@ -248,6 +299,7 @@ class MainActivity : Activity() {
     // ---------- Telegram: setup & login ----------
     private fun showApiForm() {
         clear()
+        headerIcon(R.drawable.ic_telegram)
         title("اتصال به تلگرام")
         label("از آدرس زیر api_id و api_hash بگیر (با شماره خودت وارد شو و یک اپ بساز):")
         label("my.telegram.org")
@@ -282,6 +334,7 @@ class MainActivity : Activity() {
 
     private fun showInput(h: String, buttonText: String, type: Int, submit: (String) -> Unit) {
         clear()
+        headerIcon(R.drawable.ic_telegram)
         title("ورود به تلگرام")
         val e = edit(h, type)
         btn(buttonText) { val v = e.text.toString().trim(); if (v.isNotEmpty()) submit(v) }
@@ -312,6 +365,7 @@ class MainActivity : Activity() {
     // ---------- Telegram: home & sync ----------
     private fun showHome(message: String? = null) {
         clear()
+        headerIcon(R.drawable.ic_telegram)
         title("عکس مخاطب‌ها از تلگرام")
         label("مخاطبینی که عکس ندارند خودکار عکس می‌گیرند. برای مخاطبینی که از قبل عکس دارند، اول عکس‌ها را نشانت می‌دهم و تو انتخاب می‌کنی.")
         if (message != null) label(message)
@@ -499,6 +553,7 @@ class MainActivity : Activity() {
 
     private fun showWaPair() {
         clear()
+        headerIcon(R.drawable.ic_whatsapp)
         title("اتصال به واتساپ")
         label("اپ مثل «واتساپ وب» به‌عنوان یک دستگاه لینک‌شده وصل می‌شود. شماره‌ات را با کد کشور بنویس تا یک کد ۸ حرفی بدهم.")
         label("ریسک: واتساپ این کار را رسماً قبول ندارد و ممکن است شماره را محدود کند.")
@@ -545,6 +600,7 @@ class MainActivity : Activity() {
 
     private fun showWaHome(message: String? = null) {
         clear()
+        headerIcon(R.drawable.ic_whatsapp)
         title("عکس مخاطب‌ها از واتساپ")
         label("برای کم شدن ریسک، عکس‌ها آهسته گرفته می‌شوند (حدود ۲ تا ۴ ثانیه برای هر مخاطب) و هر مخاطب تا ۷ روز دوباره چک نمی‌شود. حین کار، اپ را باز و صفحه را روشن نگه دار.")
         label("کد کشور برای شماره‌هایی که با 0 شروع می‌شوند (ایران: 98):")
