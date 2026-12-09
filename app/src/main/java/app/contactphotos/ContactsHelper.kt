@@ -307,6 +307,37 @@ object ContactsHelper {
         null
     }
 
+    private class CardParts(val json: String, val thumb: ByteArray, val crop: ByteArray, val full: ByteArray)
+
+    private fun jpegBytes(b: Bitmap, quality: Int): ByteArray =
+        ByteArrayOutputStream().also { b.compress(Bitmap.CompressFormat.JPEG, quality, it) }.toByteArray()
+
+    /**
+     * Card images. Samsung's own cards use a 296 x 640 crop (file) plus a 166 x 360 thumbnail, with coordinates
+     * measured on the photo scaled to 640 px tall. The crop file here is cut from the original at up to 1080 px
+     * tall instead, so the full-screen card is sharper.
+     */
+    private fun buildCardParts(src: Bitmap): CardParts {
+        val w = src.width
+        val h = src.height
+        // coordinates in Samsung's 640-px-tall space
+        val sw640 = maxOf(1, Math.round(w * 640f / h))
+        val cw640 = minOf(296, sw640)
+        val cx640 = (sw640 - cw640) / 2
+        // the same region, cut from the full-resolution source
+        val srcCw = maxOf(1, Math.round(cw640 * h / 640f)).coerceAtMost(w)
+        val srcCx = maxOf(0, Math.round(cx640 * h / 640f)).coerceAtMost(w - srcCw)
+        val region = Bitmap.createBitmap(src, srcCx, 0, srcCw, h)
+        val outH = h.coerceIn(640, 1080)
+        val outW = maxOf(1, Math.round(srcCw * outH / h.toFloat()))
+        val crop = Bitmap.createScaledBitmap(region, outW, outH, true)
+        val small = Bitmap.createScaledBitmap(region, 166, 360, true)
+        val full = Bitmap.createScaledBitmap(src, sw640, 640, true)
+        val json = "{\"crop_rect\":[$cx640,0,${cx640 + cw640},640],\"square_crop_rect\":[0,126,$cw640,${126 + cw640 - 1}]," +
+                "\"name_color\":\"adaptive,-15509627\"}"
+        return CardParts(json, jpegBytes(small, 90), jpegBytes(crop, 95), jpegBytes(full, 92))
+    }
+
     /** Builds a Samsung profile card from the image file. replace=true removes an existing card first. */
     fun writeCard(cr: ContentResolver, contactId: Long, path: String, replace: Boolean): Boolean {
         var tempA: Long? = null
@@ -314,18 +345,11 @@ object ContactsHelper {
         try {
             val raw = pickRawContact(cr, contactId) ?: return false
             val src = BitmapFactory.decodeFile(path) ?: return false
-            // Same geometry as Samsung's own cards: 640 px tall, 296 x 640 portrait crop, 166 x 360 thumbnail.
-            val sw = maxOf(1, Math.round(src.width * 640f / src.height))
-            val scaled = Bitmap.createScaledBitmap(src, sw, 640, true)
-            val cw = minOf(296, sw)
-            val cx = (sw - cw) / 2
-            val crop = Bitmap.createBitmap(scaled, cx, 0, cw, 640)
-            val small = Bitmap.createScaledBitmap(crop, 166, 360, true)
-            val thumb = ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, 90, it) }.toByteArray()
-            val json = "{\"crop_rect\":[$cx,0,${cx + cw},640],\"square_crop_rect\":[0,126,$cw,${126 + cw - 1}]," +
-                    "\"name_color\":\"adaptive,-15509627\"}"
-            val cropBytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, 92, it) }.toByteArray()
-            val fullBytes = ByteArrayOutputStream().also { scaled.compress(Bitmap.CompressFormat.JPEG, 92, it) }.toByteArray()
+            val parts = buildCardParts(src)
+            val thumb = parts.thumb
+            val json = parts.json
+            val cropBytes = parts.crop
+            val fullBytes = parts.full
             val a = storePhotoFile(cr, cropBytes)
             tempA = a?.first
             val b = storePhotoFile(cr, fullBytes)
@@ -402,18 +426,9 @@ object ContactsHelper {
                 ?.use { BitmapFactory.decodeStream(it) }
                 ?: return "این مخاطب عکس ندارد. اول یک عکس برایش بگذار."
 
-            // Same geometry as Samsung's own cards: photo scaled to 640 px tall,
-            // a 296 x 640 portrait crop of it, and a 166 x 360 thumbnail of that crop.
-            val sw = maxOf(1, Math.round(src.width * 640f / src.height))
-            val scaled = Bitmap.createScaledBitmap(src, sw, 640, true)
-            val cw = minOf(296, sw)
-            val cx = (sw - cw) / 2
-            val crop = Bitmap.createBitmap(scaled, cx, 0, cw, 640)
-            val small = Bitmap.createScaledBitmap(crop, 166, 360, true)
-            val out = ByteArrayOutputStream()
-            small.compress(Bitmap.CompressFormat.JPEG, 90, out)
-            val json = "{\"crop_rect\":[$cx,0,${cx + cw},640],\"square_crop_rect\":[0,126,$cw,${126 + cw - 1}]," +
-                    "\"name_color\":\"adaptive,-15509627\"}"
+            val parts = buildCardParts(src)
+            val json = parts.json
+            val out = ByteArrayOutputStream().also { it.write(parts.thumb) }
 
             cr.delete(
                 ContactsContract.Data.CONTENT_URI,
@@ -422,8 +437,8 @@ object ContactsHelper {
             )
             // Samsung cards point at two photo files kept in the contacts photo store:
             // data2 = the 296x640 card crop, data3 = the whole photo scaled to 640 px tall.
-            val cropBytes = ByteArrayOutputStream().also { crop.compress(Bitmap.CompressFormat.JPEG, 92, it) }.toByteArray()
-            val fullBytes = ByteArrayOutputStream().also { scaled.compress(Bitmap.CompressFormat.JPEG, 92, it) }.toByteArray()
+            val cropBytes = parts.crop
+            val fullBytes = parts.full
             val a = storePhotoFile(cr, cropBytes)
             val b = storePhotoFile(cr, fullBytes)
             val sha = Base64.encodeToString(MessageDigest.getInstance("SHA-1").digest(fullBytes), Base64.NO_WRAP)
