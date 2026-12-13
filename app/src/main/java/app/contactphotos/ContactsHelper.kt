@@ -6,6 +6,8 @@ import android.content.ContentUris
 import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.PointF
+import android.media.FaceDetector
 import android.net.Uri
 import android.util.Base64
 import java.security.MessageDigest
@@ -312,6 +314,56 @@ object ContactsHelper {
         null
     }
 
+    /** X position (in source pixels) of the biggest face, or null. Uses Android's built-in detector. */
+    private fun faceCenterX(src: Bitmap): Float? {
+        return try {
+            val longest = maxOf(src.width, src.height).toFloat()
+            val scale = minOf(1f, 640f / longest)
+            val w = maxOf(2, (src.width * scale).toInt() and 1.inv())
+            val h = maxOf(2, (src.height * scale).toInt())
+            val small = Bitmap.createScaledBitmap(src, w, h, true).copy(Bitmap.Config.RGB_565, false) ?: return null
+            val faces = arrayOfNulls<FaceDetector.Face>(5)
+            val n = FaceDetector(w, h, 5).findFaces(small, faces)
+            var bestDist = 0f
+            var bestX: Float? = null
+            for (i in 0 until n) {
+                val f = faces[i] ?: continue
+                if (f.confidence() < 0.4f) continue
+                if (f.eyesDistance() > bestDist) {
+                    val pt = PointF()
+                    f.getMidPoint(pt)
+                    bestDist = f.eyesDistance()
+                    bestX = pt.x * src.width / w
+                }
+            }
+            bestX
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun pixelArea(path: String): Long {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, o)
+        return maxOf(0, o.outWidth).toLong() * maxOf(0, o.outHeight).toLong()
+    }
+
+    fun dimsOfFile(path: String): String {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, o)
+        return if (o.outWidth > 0) "${o.outWidth}x${o.outHeight}" else "?"
+    }
+
+    fun dimsOfUri(cr: ContentResolver, uri: String): String = try {
+        cr.openInputStream(Uri.parse(uri))?.use { st ->
+            val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeStream(st, null, o)
+            if (o.outWidth > 0) "${o.outWidth}x${o.outHeight}" else "?"
+        } ?: "?"
+    } catch (_: Throwable) {
+        "?"
+    }
+
     private class CardParts(val json: String, val thumb: ByteArray, val crop: ByteArray, val full: ByteArray)
 
     private fun jpegBytes(b: Bitmap, quality: Int): ByteArray =
@@ -328,7 +380,11 @@ object ContactsHelper {
         // coordinates in Samsung's 640-px-tall space
         val sw640 = maxOf(1, Math.round(w * 640f / h))
         val cw640 = minOf(296, sw640)
-        val cx640 = (sw640 - cw640) / 2
+        var cx640 = (sw640 - cw640) / 2
+        // keep the face inside the narrow card: centre the crop on the largest detected face
+        faceCenterX(src)?.let { fx ->
+            cx640 = Math.round(fx * 640f / h - cw640 / 2f).coerceIn(0, maxOf(0, sw640 - cw640))
+        }
         // the same region, cut from the full-resolution source
         val srcCw = maxOf(1, Math.round(cw640 * h / 640f)).coerceAtMost(w)
         val srcCx = maxOf(0, Math.round(cx640 * h / 640f)).coerceAtMost(w - srcCw)

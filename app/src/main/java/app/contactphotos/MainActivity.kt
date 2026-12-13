@@ -417,23 +417,33 @@ class MainActivity : Activity() {
         for (c in contacts) {
             val p = found[c.id] ?: continue
             matched++
+            val area = ContactsHelper.pixelArea(p.path)
+            val prevArea = prefs.getLong("area_${c.id}", 0L)
+            // a photo we already applied (maybe from another app) that is as big or bigger wins
+            val better = prevArea == 0L || area > prevArea
+            val needCard = makeCard && c.id !in cardIds
+            if (!better && !needCard) continue
             val hash = md5(File(p.path).readBytes())
             var photoConf = false
             var cardConf = false
-            if (c.photoUri == null) {
-                val jpeg = ContactsHelper.prepareJpeg(p.path)
-                if (jpeg != null && ContactsHelper.writePhoto(cr, c.id, jpeg)) {
-                    added++; prefs.edit().putString("h_${c.id}", hash).apply()
-                } else failed++
-            } else if (prefs.getString("h_${c.id}", null) != hash) {
-                photoConf = true
+            if (better) {
+                if (c.photoUri == null) {
+                    val jpeg = ContactsHelper.prepareJpeg(p.path)
+                    if (jpeg != null && ContactsHelper.writePhoto(cr, c.id, jpeg)) {
+                        added++; prefs.edit().putString("h_${c.id}", hash).putLong("area_${c.id}", area).apply()
+                    } else failed++
+                } else if (prefs.getString("h_${c.id}", null) != hash) {
+                    photoConf = true
+                }
             }
             if (makeCard) {
-                if (c.id !in cardIds) {
+                if (needCard) {
                     if (ContactsHelper.writeCard(cr, c.id, p.path, false)) {
-                        cardsAdded++; prefs.edit().putString("c_${c.id}", hash).apply()
+                        cardsAdded++
+                        prefs.edit().putString("c_${c.id}", hash).apply()
+                        if (better) prefs.edit().putLong("area_${c.id}", area).apply()
                     } else cardsFailed++
-                } else if (prefs.getString("c_${c.id}", null) != hash) {
+                } else if (better && prefs.getString("c_${c.id}", null) != hash) {
                     cardConf = true
                 }
             }
@@ -459,7 +469,8 @@ class MainActivity : Activity() {
 
     private fun compareRow(
         labelText: String, cb: CheckBox,
-        loadCur: () -> android.graphics.Bitmap?, loadNew: () -> android.graphics.Bitmap?
+        loadCur: () -> android.graphics.Bitmap?, loadNew: () -> android.graphics.Bitmap?,
+        loadInfo: () -> String = { "" }
     ) {
         val cur = ImageView(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(72), dp(72)); scaleType = ImageView.ScaleType.CENTER_CROP
@@ -475,9 +486,11 @@ class MainActivity : Activity() {
             addView(cb); addView(cur); addView(arrow); addView(nw); addView(lbl)
         })
         scope.launch {
-            val (a, b) = withContext(Dispatchers.IO) { loadCur() to loadNew() }
+            val (ab, info) = withContext(Dispatchers.IO) { (loadCur() to loadNew()) to loadInfo() }
+            val (a, b) = ab
             if (a != null) cur.setImageBitmap(a)
             if (b != null) nw.setImageBitmap(b)
+            if (info.isNotEmpty()) lbl.text = labelText + "\n" + info
         }
     }
 
@@ -502,12 +515,12 @@ class MainActivity : Activity() {
                     for (c in selPhoto) {
                         val jpeg = ContactsHelper.prepareJpeg(c.photo.path)
                         if (jpeg != null && ContactsHelper.writePhoto(contentResolver, c.contact.id, jpeg)) {
-                            ok++; prefs.edit().putString("h_${c.contact.id}", c.hash).apply()
+                            ok++; prefs.edit().putString("h_${c.contact.id}", c.hash).putLong("area_${c.contact.id}", ContactsHelper.pixelArea(c.photo.path)).apply()
                         } else bad++
                     }
                     for (c in selCard) {
                         if (ContactsHelper.writeCard(contentResolver, c.contact.id, c.photo.path, true)) {
-                            cok++; prefs.edit().putString("c_${c.contact.id}", c.hash).apply()
+                            cok++; prefs.edit().putString("c_${c.contact.id}", c.hash).putLong("area_${c.contact.id}", ContactsHelper.pixelArea(c.photo.path)).apply()
                         } else cbad++
                     }
                 }
@@ -527,7 +540,11 @@ class MainActivity : Activity() {
                 compareRow(
                     "عکس دایره‌ای", cb,
                     { ContactsHelper.thumbFromUri(contentResolver, c.contact.photoUri!!) },
-                    { ContactsHelper.thumbFromFile(c.photo.path) }
+                    { ContactsHelper.thumbFromFile(c.photo.path) },
+                    {
+                        "فعلی " + ContactsHelper.dimsOfUri(contentResolver, c.contact.photoUri!!) +
+                                " ← جدید " + ContactsHelper.dimsOfFile(c.photo.path)
+                    }
                 )
             }
             if (c.cardConflict) {
@@ -536,7 +553,8 @@ class MainActivity : Activity() {
                 compareRow(
                     "کارت تمام‌صفحه", cb,
                     { ContactsHelper.cardThumb(contentResolver, c.contact.id) },
-                    { ContactsHelper.thumbFromFile(c.photo.path) }
+                    { ContactsHelper.thumbFromFile(c.photo.path) },
+                    { "عکس جدید " + ContactsHelper.dimsOfFile(c.photo.path) }
                 )
             }
         }
