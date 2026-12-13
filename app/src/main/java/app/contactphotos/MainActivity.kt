@@ -286,6 +286,8 @@ class MainActivity : Activity() {
         btn("بررسی فایل‌های عکس کارت") { go { ContactsHelper.cardFilesReport(contentResolver, it) } }
         btn("ساخت کارت آزمایشی (فقط مخاطب test)") { go { ContactsHelper.createTestCard(contentResolver, it) } }
         btn("حذف کارت آزمایشی") { go { ContactsHelper.removeTestCard(contentResolver, it) } }
+        btn("آزمایش: ساخت علامت کارت گوگل (فقط test)") { go { ContactsHelper.createGoogleCardMarker(contentResolver, it) } }
+        btn("حذف علامت کارت گوگل (فقط test)") { go { ContactsHelper.removeGoogleCardMarker(contentResolver, it) } }
         btn("کپی نتیجه") {
             if (last.isNotEmpty()) {
                 (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)

@@ -273,9 +273,14 @@ object ContactsHelper {
 
     private fun guardTarget(cr: ContentResolver, q: String): Pair<Long, String>? {
         val list = findContacts(cr, q, 5)
-        if (list.size != 1) return null
-        val n = list[0].second
-        return if (n.contains("test", true) || n.contains("تست")) list[0] else null
+        val exact = list.filter { it.second.equals(q.trim(), true) }
+        val pick = when {
+            exact.size == 1 -> exact[0]
+            list.size == 1 -> list[0]
+            else -> return null
+        }
+        val n = pick.second
+        return if (n.contains("test", true) || n.contains("تست")) pick else null
     }
 
     private const val GUARD_MSG =
@@ -479,6 +484,47 @@ object ContactsHelper {
                 ContactsContract.Data.CONTENT_URI,
                 "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
                 arrayOf(id.toString(), CARD_MIME)
+            )
+            "حذف شد: $n ردیف"
+        } catch (e: Throwable) {
+            "خطا: ${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    // ---------- Google calling-card marker (experiment, test contacts only) ----------
+    private const val GOOGLE_CARD_MIME = "vnd.android.cursor.item/calling_card"
+
+    fun createGoogleCardMarker(cr: ContentResolver, q: String, value: Int = 16): String {
+        return try {
+            val (id, name) = guardTarget(cr, q) ?: return GUARD_MSG
+            val raw = pickRawContact(cr, id) ?: return "حساب قابل نوشتن پیدا نشد"
+            var exists = false
+            cr.query(
+                ContactsContract.Data.CONTENT_URI, arrayOf("_id"),
+                "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+                arrayOf(id.toString(), GOOGLE_CARD_MIME), null
+            )?.use { exists = it.moveToFirst() }
+            if (exists) return "این مخاطب از قبل calling_card دارد؛ دست نمی‌زنم"
+            val v = ContentValues().apply {
+                put(ContactsContract.Data.RAW_CONTACT_ID, raw)
+                put(ContactsContract.Data.MIMETYPE, GOOGLE_CARD_MIME)
+                put(ContactsContract.Data.DATA1, value)
+            }
+            val uri = cr.insert(ContactsContract.Data.CONTENT_URI, v)
+            "contact=$id name=$name raw=$raw\ninsert result: $uri (data1=$value)\n" +
+                    "حالا Google Contacts را برای همین مخاطب باز کن و ببین مستطیل Calling Card پر شد یا نه."
+        } catch (e: Throwable) {
+            "خطا: ${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    fun removeGoogleCardMarker(cr: ContentResolver, q: String): String {
+        return try {
+            val (id, _) = guardTarget(cr, q) ?: return GUARD_MSG
+            val n = cr.delete(
+                ContactsContract.Data.CONTENT_URI,
+                "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+                arrayOf(id.toString(), GOOGLE_CARD_MIME)
             )
             "حذف شد: $n ردیف"
         } catch (e: Throwable) {
