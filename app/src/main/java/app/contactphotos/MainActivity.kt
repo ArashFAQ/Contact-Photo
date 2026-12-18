@@ -573,6 +573,79 @@ class MainActivity : Activity() {
         }
     }
 
+    private var applying = false
+
+    private fun applySelected(photos: List<Conflict>, cards: List<Conflict>, summary: String) {
+        if (applying) return
+        applying = true
+        val progress = ApplyProgress(photos.size, cards.size)
+        val useUltra = ultra
+        clear()
+        title("در حال اعمال انتخاب‌ها")
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        bar.max = progress.total
+        holder.addView(bar, LinearLayout.LayoutParams.MATCH_PARENT, dp(18))
+        val counts = label(progress.counts())
+        val current = label("")
+        val eta = label("زمان تقریبی باقی‌مانده: در حال محاسبه…")
+        label("عکس و کارت هر مخاطب جداگانه شمرده می‌شوند. تغییرات انجام‌شده پس از توقف باقی می‌مانند.")
+        lateinit var stop: Button
+        stop = btn("توقف پس از مورد جاری") {
+            progress.stop()
+            stop.isEnabled = false
+            stop.text = "در حال توقف…"
+            eta.text = "پس از پایان مورد جاری متوقف می‌شود."
+        }
+        (holder.parent as? ScrollView)?.scrollTo(0, 0)
+        holder.keepScreenOn = true
+        scope.launch {
+            try {
+                for ((card, items) in listOf(false to photos, true to cards)) {
+                    for (c in items) {
+                        if (progress.stopping) break
+                        current.text = (if (card) "کارت تمام‌صفحه" else "عکس مخاطب") + " • " + c.contact.name
+                        val started = android.os.SystemClock.elapsedRealtime()
+                        val success = withContext(Dispatchers.IO) {
+                            try {
+                                replaceSelected(c, card, useUltra)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                false
+                            }
+                        }
+                        progress.record(card, success, android.os.SystemClock.elapsedRealtime() - started)
+                        bar.progress = progress.done
+                        counts.text = progress.counts()
+                        if (!progress.stopping) eta.text = "زمان تقریبی باقی‌مانده: " + progress.estimate()
+                    }
+                }
+                goHome(progress.result() + "\n\n" + summary)
+            } finally {
+                holder.keepScreenOn = false
+                applying = false
+            }
+        }
+    }
+
+    private fun replaceSelected(c: Conflict, card: Boolean, useUltra: Boolean): Boolean {
+        val id = c.contact.id
+        val path = c.photo.path
+        val area = ContactsHelper.pixelArea(path)
+        if (area <= 0) return false
+        val edit = prefs.edit()
+        if (card) {
+            if (!ContactsHelper.writeCard(contentResolver, id, path, true, useUltra)) return false
+            edit.putString("c_$id", c.hash).putBoolean("uhd25_$id", useUltra)
+        } else {
+            val jpeg = ContactsHelper.prepareJpeg(path) ?: return false
+            if (!ContactsHelper.writePhoto(contentResolver, id, jpeg)) return false
+            edit.putString("h_$id", c.hash)
+        }
+        edit.putLong("area_$id", area).apply()
+        return true
+    }
+
     private fun showReview(conflicts: List<Conflict>, summary: String) {
         clear()
         title("جایگزین شود؟")
@@ -588,26 +661,7 @@ class MainActivity : Activity() {
             val selPhoto = photoChecks.filter { it.first.isChecked }.map { it.second }
             val selCard = cardChecks.filter { it.first.isChecked }.map { it.second }
             if (selPhoto.isEmpty() && selCard.isEmpty()) { goHome(summary + "\nچیزی جایگزین نشد."); return@btn }
-            scope.launch {
-                var ok = 0; var bad = 0; var cok = 0; var cbad = 0
-                withContext(Dispatchers.IO) {
-                    for (c in selPhoto) {
-                        val jpeg = ContactsHelper.prepareJpeg(c.photo.path)
-                        if (jpeg != null && ContactsHelper.writePhoto(contentResolver, c.contact.id, jpeg)) {
-                            ok++; prefs.edit().putString("h_${c.contact.id}", c.hash).putLong("area_${c.contact.id}", ContactsHelper.pixelArea(c.photo.path)).apply()
-                        } else bad++
-                    }
-                    for (c in selCard) {
-                        if (ContactsHelper.writeCard(contentResolver, c.contact.id, c.photo.path, true, ultra)) {
-                            cok++; prefs.edit().putString("c_${c.contact.id}", c.hash).putBoolean("uhd25_${c.contact.id}", ultra).putLong("area_${c.contact.id}", ContactsHelper.pixelArea(c.photo.path)).apply()
-                        } else cbad++
-                    }
-                }
-                goHome(
-                    summary + "\nعکس دایره‌ای جایگزین شد: $ok" + (if (bad > 0) " (ناموفق: $bad)" else "") +
-                            "\nکارت جایگزین شد: $cok" + (if (cbad > 0) " (ناموفق: $cbad)" else "")
-                )
-            }
+            applySelected(selPhoto, selCard, summary)
         }
         for (c in conflicts) {
             holder.addView(TextView(this).apply {
