@@ -49,6 +49,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        galleryName = savedInstanceState?.getString("galleryName").orEmpty()
         window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
         holder = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -230,7 +231,25 @@ class MainActivity : Activity() {
     }
 
     // ---------- diagnostics ----------
-    private fun showDiag() {
+    private var galleryName = ""
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("galleryName", galleryName)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 704 || resultCode != RESULT_OK) return
+        val uri = data?.data
+        if (uri?.scheme != "content") {
+            toast("عکس قابل خواندن نیست")
+            return
+        }
+        showDiag(uri)
+    }
+
+    private fun showDiag(gallery: Uri? = null) {
         clear(); inTg = false
         title("بررسی فنی مخاطب")
         label("بخشی از اسم مخاطبی را بنویس که Calling Card دارد. برای آزمایش، مخاطبی با نام دقیق test یا تست و یک عکس بساز. ساخت آزمایشی کارت قبلی او را جایگزین می‌کند.")
@@ -291,6 +310,29 @@ class MainActivity : Activity() {
         }
         btn("بررسی فایل‌های عکس کارت") { go { ContactsHelper.cardFilesReport(contentResolver, it) } }
         btn("ساخت کارت آزمایشی (فقط مخاطب test)") { go { ContactsHelper.createTestCard(contentResolver, it, ultra) } }
+        btn("انتخاب عکس اصلی از گالری") {
+            galleryName = nameE.text.toString().trim()
+            val picker = if (Build.VERSION.SDK_INT >= 33)
+                Intent(android.provider.MediaStore.ACTION_PICK_IMAGES)
+            else Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            try {
+                startActivityForResult(picker.setType("image/*"), 704)
+            } catch (_: android.content.ActivityNotFoundException) {
+                toast("انتخاب‌گر عکس در دسترس نیست")
+            }
+        }
+        if (gallery != null) {
+            nameE.setText(galleryName)
+            label("عکس انتخاب شد. برای جایگزینی کارت، نام دقیق تست یا test را وارد کن. عکس عادی مخاطب تغییر نمی‌کند.")
+            btn("ساخت کارت از گالری • " + if (ultra) "Ultra HD" else "معمولی") {
+                if (nameE.text.isNullOrBlank()) {
+                    toast("نام مخاطب آزمایشی را وارد کن")
+                    return@btn
+                }
+                out.text = "در حال پردازش عکس…"
+                go { ContactsHelper.createTestCard(contentResolver, it, ultra, gallery) }
+            }
+        }
         btn("حذف کارت آزمایشی") { go { ContactsHelper.removeTestCard(contentResolver, it) } }
         btn("آزمایش: ساخت علامت کارت گوگل (فقط test)") { go { ContactsHelper.createGoogleCardMarker(contentResolver, it) } }
         btn("حذف علامت کارت گوگل (فقط test)") { go { ContactsHelper.removeGoogleCardMarker(contentResolver, it) } }

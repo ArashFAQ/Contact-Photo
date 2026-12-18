@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.content.ContentUris
 import android.database.Cursor
 import android.graphics.Bitmap
+import android.graphics.ImageDecoder
 import android.graphics.BitmapFactory
 import android.graphics.PointF
 import android.media.FaceDetector
@@ -371,7 +372,7 @@ object ContactsHelper {
         ByteArrayOutputStream().also { b.compress(Bitmap.CompressFormat.JPEG, quality, it) }.toByteArray()
 
     // Keep Samsung metadata in its 640px coordinate system regardless of JPEG size.
-    private fun buildCardParts(src: Bitmap, ultra: Boolean): CardParts {
+    private fun buildCardParts(src: Bitmap, ultra: Boolean, report: StringBuilder?): CardParts {
         val w = src.width
         val h = src.height
         // coordinates in Samsung's 640-px-tall space
@@ -393,6 +394,8 @@ object ContactsHelper {
         val full = if (ultra) src else Bitmap.createScaledBitmap(src, sw640, 640, true)
         val json = "{\"crop_rect\":[$cx640,0,${cx640 + cw640},640],\"square_crop_rect\":[0,126,$cw640,${126 + cw640 - 1}]," +
                 "\"name_color\":\"adaptive,-15509627\"}"
+        report?.append("برش قبل از ذخیره: ${crop.width}×${crop.height}\n")
+        report?.append("عکس کامل قبل از ذخیره: ${full.width}×${full.height}\n")
         return CardParts(json, jpegBytes(small, 90), jpegBytes(crop, if (ultra) 100 else 95), jpegBytes(full, if (ultra) 100 else 92))
     }
 
@@ -405,12 +408,12 @@ object ContactsHelper {
         return saveCard(cr, contactId, src, replace, ultra)
     }
 
-    private fun saveCard(cr: ContentResolver, contactId: Long, src: Bitmap, replace: Boolean, ultra: Boolean): Boolean {
+    private fun saveCard(cr: ContentResolver, contactId: Long, src: Bitmap, replace: Boolean, ultra: Boolean, report: StringBuilder? = null): Boolean {
         var tempA: Long? = null
         var tempB: Long? = null
         try {
             val raw = pickRawContact(cr, contactId) ?: return false
-            val parts = buildCardParts(src, ultra)
+            val parts = buildCardParts(src, ultra, report)
             val thumb = parts.thumb
             val json = parts.json
             val cropBytes = parts.crop
@@ -491,15 +494,42 @@ object ContactsHelper {
         }
     }
 
-    fun createTestCard(cr: ContentResolver, q: String, ultra: Boolean): String {
+    private fun galleryBitmap(cr: ContentResolver, uri: Uri, report: StringBuilder): Bitmap? {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+        val w = options.outWidth
+        val h = options.outHeight
+        if (w <= 0 || h <= 0 || w.toLong() > 12L * h) return null
+        report.append("فایل گالری: ${w}×${h}\n")
+        val sample = CardSize.sample(w, h)
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            return ImageDecoder.decodeBitmap(ImageDecoder.createSource(cr, uri)) { decoder, _, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.setTargetSampleSize(sample)
+            }
+        }
+        options.inJustDecodeBounds = false
+        options.inSampleSize = sample
+        return cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+    }
+
+    @Synchronized
+    fun createTestCard(cr: ContentResolver, q: String, ultra: Boolean, gallery: Uri? = null): String {
         if (!q.equals("test", true) && q != "تست") return GUARD_MSG
         val (id, name) = findContacts(cr, q, 2).singleOrNull() ?: return GUARD_MSG
         if (!name.equals(q, true)) return GUARD_MSG
-        val uri = ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, id)
-        val src = ContactsContract.Contacts.openContactPhotoInputStream(cr, uri, true)
-            ?.use { BitmapFactory.decodeStream(it) } ?: return "مخاطب آزمایشی عکس ندارد"
-        if (!saveCard(cr, id, src, id in contactsWithCard(cr), ultra)) return "ذخیره کارت ناموفق بود"
-        return "عکس ورودی: ${src.width}×${src.height}\n" + cardFilesReport(cr, name)
+        val report = StringBuilder(if (ultra) "Ultra HD\n" else "معمولی\n")
+        val src = if (gallery != null) {
+            galleryBitmap(cr, gallery, report) ?: return "خواندن عکس گالری ناموفق بود"
+        } else {
+            val uri = ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, id)
+            ContactsContract.Contacts.openContactPhotoInputStream(cr, uri, true)
+                ?.use { BitmapFactory.decodeStream(it) } ?: return "مخاطب آزمایشی عکس ندارد"
+        }
+        report.append("ورودی پردازش: ${src.width}×${src.height}\n")
+        if (!saveCard(cr, id, src, id in contactsWithCard(cr), ultra, report))
+            return report.append("ذخیره کارت ناموفق بود").toString()
+        return report.append("پس از ذخیره:\n").append(cardFilesReport(cr, name)).toString()
     }
 
     fun removeTestCard(cr: ContentResolver, q: String): String {
