@@ -168,6 +168,12 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean("make_card", true)
             setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean("make_card", v).apply() }
         })
+        holder.addView(CheckBox(this).apply {
+            text = "Ultra HD • کارت سامسونگ تا ارتفاع ۳۱۲۰ پیکسل"
+            isChecked = ultra
+            setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean("ultra", v).apply() }
+        })
+        label("برای بازسازی، ساخت کارت و Ultra HD را روشن کن و همگام‌سازی کن. کارت‌های قبلی را در صفحه مقایسه انتخاب کن.")
         menuCard(R.drawable.ic_telegram, "تلگرام", "گرفتن عکس مخاطبین از تلگرام") { openTelegram() }
         menuCard(R.drawable.ic_whatsapp, "واتساپ", "گرفتن عکس مخاطبین از واتساپ") { openWhatsApp() }
         menuCard(R.drawable.ic_update, "آپدیت برنامه", "نسخه فعلی: ${Updater.currentCode(this)}") { showUpdate() }
@@ -227,7 +233,7 @@ class MainActivity : Activity() {
     private fun showDiag() {
         clear(); inTg = false
         title("بررسی فنی مخاطب")
-        label("بخشی از اسم مخاطبی را بنویس که Calling Card دارد. اپ فقط می‌خواند و چیزی را تغییر نمی‌دهد.")
+        label("بخشی از اسم مخاطبی را بنویس که Calling Card دارد. برای آزمایش، مخاطبی با نام دقیق test یا تست و یک عکس بساز. ساخت آزمایشی کارت قبلی او را جایگزین می‌کند.")
         val nameE = edit("اسم مخاطب", InputType.TYPE_CLASS_TEXT)
         val out = TextView(this).apply {
             textSize = 11f; typeface = Typeface.MONOSPACE; setTextIsSelectable(true)
@@ -284,7 +290,7 @@ class MainActivity : Activity() {
             }
         }
         btn("بررسی فایل‌های عکس کارت") { go { ContactsHelper.cardFilesReport(contentResolver, it) } }
-        btn("ساخت کارت آزمایشی (فقط مخاطب test)") { go { ContactsHelper.createTestCard(contentResolver, it) } }
+        btn("ساخت کارت آزمایشی (فقط مخاطب test)") { go { ContactsHelper.createTestCard(contentResolver, it, ultra) } }
         btn("حذف کارت آزمایشی") { go { ContactsHelper.removeTestCard(contentResolver, it) } }
         btn("آزمایش: ساخت علامت کارت گوگل (فقط test)") { go { ContactsHelper.createGoogleCardMarker(contentResolver, it) } }
         btn("حذف علامت کارت گوگل (فقط test)") { go { ContactsHelper.removeGoogleCardMarker(contentResolver, it) } }
@@ -408,6 +414,8 @@ class MainActivity : Activity() {
     }
 
     // ---------- shared: apply / review ----------
+    private val ultra get() = prefs.getBoolean("ultra", false)
+
     private fun process(contacts: List<PhoneContact>, found: Map<Long, TgPhoto>, note: String? = null): SyncResult {
         val cr = contentResolver
         val makeCard = prefs.getBoolean("make_card", true)
@@ -422,7 +430,9 @@ class MainActivity : Activity() {
             // a photo we already applied (maybe from another app) that is as big or bigger wins
             val better = prevArea == 0L || area > prevArea
             val needCard = makeCard && c.id !in cardIds
-            if (!better && !needCard) continue
+            val upgrade = ultra && makeCard && !needCard && area > 0 &&
+                area >= prevArea && !prefs.getBoolean("uhd_${c.id}", false)
+            if (!better && !needCard && !upgrade) continue
             val hash = md5(File(p.path).readBytes())
             var photoConf = false
             var cardConf = false
@@ -438,12 +448,12 @@ class MainActivity : Activity() {
             }
             if (makeCard) {
                 if (needCard) {
-                    if (ContactsHelper.writeCard(cr, c.id, p.path, false)) {
+                    if (ContactsHelper.writeCard(cr, c.id, p.path, false, ultra)) {
                         cardsAdded++
-                        prefs.edit().putString("c_${c.id}", hash).apply()
+                        prefs.edit().putString("c_${c.id}", hash).putBoolean("uhd_${c.id}", ultra).apply()
                         if (better) prefs.edit().putLong("area_${c.id}", area).apply()
                     } else cardsFailed++
-                } else if (better && prefs.getString("c_${c.id}", null) != hash) {
+                } else if (upgrade || better && prefs.getString("c_${c.id}", null) != hash) {
                     cardConf = true
                 }
             }
@@ -519,8 +529,8 @@ class MainActivity : Activity() {
                         } else bad++
                     }
                     for (c in selCard) {
-                        if (ContactsHelper.writeCard(contentResolver, c.contact.id, c.photo.path, true)) {
-                            cok++; prefs.edit().putString("c_${c.contact.id}", c.hash).putLong("area_${c.contact.id}", ContactsHelper.pixelArea(c.photo.path)).apply()
+                        if (ContactsHelper.writeCard(contentResolver, c.contact.id, c.photo.path, true, ultra)) {
+                            cok++; prefs.edit().putString("c_${c.contact.id}", c.hash).putBoolean("uhd_${c.contact.id}", ultra).putLong("area_${c.contact.id}", ContactsHelper.pixelArea(c.photo.path)).apply()
                         } else cbad++
                     }
                 }
@@ -551,7 +561,7 @@ class MainActivity : Activity() {
                 val cb = CheckBox(this)
                 cardChecks.add(cb to c)
                 compareRow(
-                    "کارت تمام‌صفحه", cb,
+                    if (ultra) "بازسازی کارت Ultra HD" else "کارت تمام‌صفحه", cb,
                     { ContactsHelper.cardThumb(contentResolver, c.contact.id) },
                     { ContactsHelper.thumbFromFile(c.photo.path) },
                     { "عکس جدید " + ContactsHelper.dimsOfFile(c.photo.path) }
@@ -681,6 +691,15 @@ class MainActivity : Activity() {
 
         // 2) photos, slowly
         val found = HashMap<Long, TgPhoto>()
+        // Reuse recent WhatsApp downloads only when they match the last applied card.
+        if (ultra && prefs.getBoolean("make_card", true)) {
+            for (c in contacts) {
+                if (now - prefs.getLong("wa_t_${c.id}", 0L) > week) continue
+                val cached = File(cacheDir, "wa_${c.id}.jpg")
+                val hash = prefs.getString("c_${c.id}", null) ?: continue
+                if (cached.isFile && runCatching { md5(cached.readBytes()) }.getOrNull() == hash) found[c.id] = TgPhoto(c.name, cached.path)
+            }
+        }
         val targets = ArrayList<Pair<PhoneContact, String>>()
         for (c in todo) {
             val jid = c.raws.firstNotNullOfOrNull { r -> Intl.normalize(r, cc)?.let { onWa[it] } }
