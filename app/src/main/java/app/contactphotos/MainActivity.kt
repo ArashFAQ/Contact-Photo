@@ -500,7 +500,7 @@ class MainActivity : Activity() {
             val better = prevArea == 0L || area > prevArea
             val needCard = makeCard && c.id !in cardIds
             val upgrade = ultra && makeCard && !needCard && area > 0 &&
-                area >= prevArea && !prefs.getBoolean("uhd_${c.id}", false)
+                area >= prevArea && !prefs.getBoolean("uhd25_${c.id}", false)
             if (!better && !needCard && !upgrade) continue
             val hash = md5(File(p.path).readBytes())
             var photoConf = false
@@ -519,7 +519,7 @@ class MainActivity : Activity() {
                 if (needCard) {
                     if (ContactsHelper.writeCard(cr, c.id, p.path, false, ultra)) {
                         cardsAdded++
-                        prefs.edit().putString("c_${c.id}", hash).putBoolean("uhd_${c.id}", ultra).apply()
+                        prefs.edit().putString("c_${c.id}", hash).putBoolean("uhd25_${c.id}", ultra).apply()
                         if (better) prefs.edit().putLong("area_${c.id}", area).apply()
                     } else cardsFailed++
                 } else if (upgrade || better && prefs.getString("c_${c.id}", null) != hash) {
@@ -599,7 +599,7 @@ class MainActivity : Activity() {
                     }
                     for (c in selCard) {
                         if (ContactsHelper.writeCard(contentResolver, c.contact.id, c.photo.path, true, ultra)) {
-                            cok++; prefs.edit().putString("c_${c.contact.id}", c.hash).putBoolean("uhd_${c.contact.id}", ultra).putLong("area_${c.contact.id}", ContactsHelper.pixelArea(c.photo.path)).apply()
+                            cok++; prefs.edit().putString("c_${c.contact.id}", c.hash).putBoolean("uhd25_${c.contact.id}", ultra).putLong("area_${c.contact.id}", ContactsHelper.pixelArea(c.photo.path)).apply()
                         } else cbad++
                     }
                 }

@@ -433,11 +433,18 @@ object ContactsHelper {
             val json = parts.json
             val cropBytes = parts.crop
             val fullBytes = parts.full
-            val a = storePhotoFile(cr, cropBytes)
-            tempA = a?.first
-            val b = storePhotoFile(cr, fullBytes)
-            tempB = b?.first
-            if (a == null || b == null) return false
+            val direct = ultra && android.os.Build.MANUFACTURER.equals("samsung", true)
+            val (cropId, fullId) = if (direct) {
+                val staging = newStagingContact(cr)
+                tempA = ContentUris.parseId(staging)
+                stageSamsung(cr, staging, parts, report)
+            } else {
+                val a = storePhotoFile(cr, cropBytes) ?: return false
+                tempA = a.first
+                val b = storePhotoFile(cr, fullBytes) ?: return false
+                tempB = b.first
+                a.second to b.second
+            }
             val sha = Base64.encodeToString(MessageDigest.getInstance("SHA-1").digest(fullBytes), Base64.NO_WRAP)
             val ops = arrayListOf<ContentProviderOperation>()
             ops.add(ContentProviderOperation.newAssertQuery(ContactsContract.Data.CONTENT_URI)
@@ -454,8 +461,8 @@ object ContactsHelper {
                 put(ContactsContract.Data.RAW_CONTACT_ID, raw)
                 put(ContactsContract.Data.MIMETYPE, CARD_MIME)
                 put(ContactsContract.Data.DATA1, json)
-                put(ContactsContract.Data.DATA2, a.second)
-                put(ContactsContract.Data.DATA3, b.second)
+                put(ContactsContract.Data.DATA2, cropId)
+                put(ContactsContract.Data.DATA3, fullId)
                 put(ContactsContract.Data.DATA14, sha)
                 put(ContactsContract.Data.DATA15, thumb)
             }
@@ -514,53 +521,68 @@ object ContactsHelper {
     }
 
     // One UI's editor uses the raw contact ID for the file URI and the Data ID for readback.
+    private fun newStagingContact(cr: ContentResolver): Uri {
+        return cr.insert(ContactsContract.RawContacts.CONTENT_URI, ContentValues().apply {
+            putNull(ContactsContract.RawContacts.ACCOUNT_TYPE)
+            putNull(ContactsContract.RawContacts.ACCOUNT_NAME)
+            put(ContactsContract.RawContacts.AGGREGATION_MODE, ContactsContract.RawContacts.AGGREGATION_MODE_DISABLED)
+        }) ?: error("ساخت مخاطب موقت ناموفق بود")
+    }
+
+    // Only attach verified files to the real contact, in the existing atomic batch.
+    private fun stageSamsung(cr: ContentResolver, rawUri: Uri, parts: CardParts, report: StringBuilder?): Pair<Long, Long> {
+        val rawId = ContentUris.parseId(rawUri)
+        check(rawId > 0)
+        val row = cr.insert(ContactsContract.Data.CONTENT_URI, ContentValues().apply {
+            put(ContactsContract.Data.RAW_CONTACT_ID, rawId)
+            put(ContactsContract.Data.MIMETYPE, CARD_MIME)
+            put(ContactsContract.Data.DATA1, parts.json)
+            put(ContactsContract.Data.DATA15, parts.thumb)
+        }) ?: error("insert")
+        for ((column, bytes) in listOf("data2" to parts.crop, "data3" to parts.full)) {
+            report?.append("نوشتن $column: ")
+            val target = ContactsContract.AUTHORITY_URI.buildUpon()
+                .appendPath("profile_card_file").appendPath(rawId.toString())
+                .appendQueryParameter("storageColumn", column).build()
+            val fd = cr.openAssetFileDescriptor(target, "w") ?: error("open")
+            fd.use { it.createOutputStream().use { output -> output.write(bytes) } }
+            report?.append("$column: ارسال ${bytes.size} بایت\n")
+        }
+        val ids = mutableListOf<Long>()
+        for (column in listOf("data2", "data3")) {
+            var fileId = 0L
+            for (attempt in 0 until 30) {
+                cr.query(row, arrayOf(column), null, null, null)?.use {
+                    if (it.moveToFirst() && !it.isNull(0)) fileId = it.getLong(0)
+                }
+                if (fileId > 0) break
+                Thread.sleep(100)
+            }
+            check(fileId > 0) { "شناسه فایل ثبت نشد" }
+            val result = describeFile(cr, fileId.toString())
+            report?.append("$column پس از ذخیره: $result\n")
+            val bytes = if (column == "data2") parts.crop else parts.full
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            check(result.startsWith("${bounds.outWidth}x${bounds.outHeight} "))
+            ids.add(fileId)
+        }
+        return ids[0] to ids[1]
+    }
+
     @Synchronized
     fun probeSamsungCard(cr: ContentResolver, uri: Uri): String {
         if (!android.os.Build.MANUFACTURER.equals("samsung", true)) return "این آزمایش ویژه سامسونگ است"
         val report = StringBuilder("آزمایش مستقیم سامسونگ • مخاطب موقت\n")
         val src = galleryBitmap(cr, uri, report) ?: return "خواندن عکس گالری ناموفق بود"
         val parts = samsungParts(src, report)
-        val rawUri = cr.insert(ContactsContract.RawContacts.CONTENT_URI, ContentValues().apply {
-            putNull(ContactsContract.RawContacts.ACCOUNT_TYPE)
-            putNull(ContactsContract.RawContacts.ACCOUNT_NAME)
-            put(ContactsContract.RawContacts.AGGREGATION_MODE, ContactsContract.RawContacts.AGGREGATION_MODE_DISABLED)
-        }) ?: return "ساخت مخاطب موقت ناموفق بود"
-        var stage = "ساخت ردیف کارت"
+        val rawUri = newStagingContact(cr)
         try {
-            val rawId = ContentUris.parseId(rawUri)
-            check(rawId > 0)
-            val row = cr.insert(ContactsContract.Data.CONTENT_URI, ContentValues().apply {
-                put(ContactsContract.Data.RAW_CONTACT_ID, rawId)
-                put(ContactsContract.Data.MIMETYPE, CARD_MIME)
-                put(ContactsContract.Data.DATA1, parts.json)
-                put(ContactsContract.Data.DATA15, parts.thumb)
-            }) ?: error("insert")
-            for ((column, bytes) in listOf("data2" to parts.crop, "data3" to parts.full)) {
-                stage = "نوشتن $column"
-                val target = ContactsContract.AUTHORITY_URI.buildUpon()
-                    .appendPath("profile_card_file").appendPath(rawId.toString())
-                    .appendQueryParameter("storageColumn", column).build()
-                val fd = cr.openAssetFileDescriptor(target, "w") ?: error("open")
-                fd.use { it.createOutputStream().use { output -> output.write(bytes) } }
-                report.append("$column: ارسال ${bytes.size} بایت\n")
-            }
-            stage = "بازخوانی"
-            for (column in listOf("data2", "data3")) {
-                var fileId = 0L
-                for (attempt in 0 until 30) {
-                    cr.query(row, arrayOf(column), null, null, null)?.use {
-                        if (it.moveToFirst() && !it.isNull(0)) fileId = it.getLong(0)
-                    }
-                    if (fileId > 0) break
-                    Thread.sleep(100)
-                }
-                val result = if (fileId > 0) describeFile(cr, fileId.toString()) else "شناسه فایل ثبت نشد"
-                report.append("$column پس از ذخیره: $result\n")
-            }
+            stageSamsung(cr, rawUri, parts, report)
         } catch (e: SecurityException) {
-            report.append("$stage: دسترسی رد شد (SecurityException)\n")
+            report.append("دسترسی رد شد (SecurityException)\n")
         } catch (e: Exception) {
-            report.append("$stage: ${e.javaClass.simpleName}\n")
+            report.append("خطا: ${e.javaClass.simpleName}\n")
         } finally {
             val removed = runCatching { cr.delete(rawUri, null, null) > 0 }.getOrDefault(false)
             report.append(if (removed) "مخاطب موقت حذف شد" else "هشدار: حذف مخاطب موقت تأیید نشد")

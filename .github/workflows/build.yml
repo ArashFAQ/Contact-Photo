@@ -59,3 +59,19 @@ jobs:
           tag_name: build-${{ github.run_number }}
           name: Build ${{ github.run_number }}
           files: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Keep the newest two published APK releases
+        if: github.ref == 'refs/heads/main'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const repo = context.repo
+            const releases = await github.paginate(github.rest.repos.listReleases, {...repo, per_page: 100})
+            const builds = releases.filter(r => !r.draft && !r.prerelease && /^build-[0-9]+$/.test(r.tag_name))
+              .sort((a,b) => Number(b.tag_name.slice(6)) - Number(a.tag_name.slice(6)))
+            const ready = r => r.assets.some(a => a.name === 'app-debug.apk' && a.state === 'uploaded' && a.size > 0)
+            if (builds.length <= 2 || builds[0].tag_name !== 'build-' + context.runNumber || !builds.slice(0, 2).every(ready)) return
+            for (const release of builds.slice(2)) {
+              core.info('Removing release ' + release.tag_name)
+              await github.rest.repos.deleteRelease({...repo, release_id: release.id})
+            }
