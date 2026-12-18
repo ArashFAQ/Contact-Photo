@@ -324,6 +324,28 @@ class MainActivity : Activity() {
         if (gallery != null) {
             nameE.setText(galleryName)
             label("مقایسه با عکس انتخابی روی مخاطب‌های موقت انجام می‌شود. کارت‌های فعلی تغییر نمی‌کنند.")
+            btn("آزمایش مستقیم سامسونگ • مخاطب موقت") {
+                out.text = "در حال آزمایش مسیر کارت سامسونگ…"
+                go(false) { ContactsHelper.probeSamsungCard(contentResolver, gallery) }
+            }
+            label("گزینه بعدی عکس را به برنامه مخاطبین سامسونگ می‌فرستد. انتخاب مخاطب و ذخیره در آن برنامه انجام می‌شود.")
+            btn("باز کردن عکس در ویرایشگر کارت سامسونگ") {
+                try {
+                    val editor = Intent("com.samsung.contacts.action.SET_AS_PROFILE_CARD").apply {
+                        setClassName("com.samsung.android.app.contacts",
+                            "com.samsung.android.contacts.editor.SetProfilePhotoActivity")
+                        setDataAndType(gallery, contentResolver.getType(gallery) ?: "image/*")
+                        putExtra(Intent.EXTRA_STREAM, gallery)
+                        clipData = ClipData.newRawUri("photo", gallery)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(editor)
+                } catch (_: android.content.ActivityNotFoundException) {
+                    toast("ویرایشگر سامسونگ پیدا نشد")
+                } catch (_: SecurityException) {
+                    toast("سامسونگ اجازه باز کردن ویرایشگر یا عکس را نداد")
+                }
+            }
             btn("مقایسه روش‌های ذخیره (بدون تغییر کارت)") {
                 out.text = "در حال آزمایش…"
                 go(false) { ContactsHelper.compareStorage(contentResolver, gallery) }
