@@ -170,7 +170,7 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean("make_card", v).apply() }
         })
         holder.addView(CheckBox(this).apply {
-            text = "Ultra HD • کارت سامسونگ تا ارتفاع ۳۱۲۰ پیکسل"
+            text = "Ultra HD • کارت سامسونگ ۱۰۸۰ × ۲۳۴۰"
             isChecked = ultra
             setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean("ultra", v).apply() }
         })
@@ -293,9 +293,9 @@ class MainActivity : Activity() {
                 }
             }
         }
-        fun go(block: (String) -> String) {
+        fun go(requireName: Boolean = true, block: (String) -> String) {
             val q = nameE.text.toString().trim()
-            if (q.isEmpty()) return
+            if (requireName && q.isEmpty()) return
             if (!hasPerms()) { toast("اول دسترسی مخاطبین را بده"); requestPermissions(perms, 1); return }
             scope.launch {
                 try {
@@ -323,6 +323,11 @@ class MainActivity : Activity() {
         }
         if (gallery != null) {
             nameE.setText(galleryName)
+            label("مقایسه با عکس انتخابی روی مخاطب‌های موقت انجام می‌شود. کارت‌های فعلی تغییر نمی‌کنند.")
+            btn("مقایسه روش‌های ذخیره (بدون تغییر کارت)") {
+                out.text = "در حال آزمایش…"
+                go(false) { ContactsHelper.compareStorage(contentResolver, gallery) }
+            }
             label("عکس انتخاب شد. برای جایگزینی کارت، نام دقیق تست یا test را وارد کن. عکس عادی مخاطب تغییر نمی‌کند.")
             btn("ساخت کارت از گالری • " + if (ultra) "Ultra HD" else "معمولی") {
                 if (nameE.text.isNullOrBlank()) {

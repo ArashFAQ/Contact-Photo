@@ -252,6 +252,8 @@ object ContactsHelper {
             if (list.isEmpty()) return "مخاطبی با این اسم پیدا نشد"
             for ((id, name) in list) {
                 sb.append("contact=").append(id).append(" ").append(name).append("\n")
+                val count = cardCount(cr, id)
+                if (count > 1) sb.append("هشدار: $count کارت موجود است. حذف و جایگزینی متوقف شد.\n")
                 var any = false
                 cr.query(
                     ContactsContract.Data.CONTENT_URI, arrayOf("data2", "data3"),
@@ -371,8 +373,20 @@ object ContactsHelper {
     private fun jpegBytes(b: Bitmap, quality: Int): ByteArray =
         ByteArrayOutputStream().also { b.compress(Bitmap.CompressFormat.JPEG, quality, it) }.toByteArray()
 
-    // Keep Samsung metadata in its 640px coordinate system regardless of JPEG size.
+    // One UI uses full-image coordinates for crop_rect and card pixels for square_crop_rect.
+    private fun samsungParts(src: Bitmap, report: StringBuilder?): CardParts {
+        val (w, h, x, y, cw, ch) = CardSize.layout(src.width, src.height, faceCenterX(src, true))
+        val full = Bitmap.createScaledBitmap(src, w, h, true)
+        val region = Bitmap.createBitmap(full, x, y, cw, ch)
+        val crop = Bitmap.createScaledBitmap(region, 1080, 2340, true)
+        val thumb = Bitmap.createScaledBitmap(crop, 166, 360, true)
+        val json = """{"crop_rect":[$x,$y,${x+cw},${y+ch}],"square_crop_rect":[0,708,1080,1788],"name_color":"adaptive,-16777216"}"""
+        report?.append("برش قبل از ذخیره: 1080×2340\nعکس کامل: ${w}×${h}\n")
+        return CardParts(json, jpegBytes(thumb, 90), jpegBytes(crop, 97), jpegBytes(full, 97))
+    }
+
     private fun buildCardParts(src: Bitmap, ultra: Boolean, report: StringBuilder?): CardParts {
+        if (ultra) return samsungParts(src, report)
         val w = src.width
         val h = src.height
         // coordinates in Samsung's 640-px-tall space
@@ -387,16 +401,16 @@ object ContactsHelper {
         val srcCw = maxOf(1, Math.round(cw640 * h / 640f)).coerceAtMost(w)
         val srcCx = maxOf(0, Math.round(cx640 * h / 640f)).coerceAtMost(w - srcCw)
         val region = Bitmap.createBitmap(src, srcCx, 0, srcCw, h)
-        val outH = CardSize.cropHeight(h, ultra)
+        val outH = h.coerceIn(640, 1080)
         val outW = maxOf(1, Math.round(srcCw * outH / h.toFloat()))
         val crop = Bitmap.createScaledBitmap(region, outW, outH, true)
         val small = Bitmap.createScaledBitmap(region, 166, 360, true)
-        val full = if (ultra) src else Bitmap.createScaledBitmap(src, sw640, 640, true)
+        val full = Bitmap.createScaledBitmap(src, sw640, 640, true)
         val json = "{\"crop_rect\":[$cx640,0,${cx640 + cw640},640],\"square_crop_rect\":[0,126,$cw640,${126 + cw640 - 1}]," +
                 "\"name_color\":\"adaptive,-15509627\"}"
         report?.append("برش قبل از ذخیره: ${crop.width}×${crop.height}\n")
         report?.append("عکس کامل قبل از ذخیره: ${full.width}×${full.height}\n")
-        return CardParts(json, jpegBytes(small, 90), jpegBytes(crop, if (ultra) 100 else 95), jpegBytes(full, if (ultra) 100 else 92))
+        return CardParts(json, jpegBytes(small, 90), jpegBytes(crop, 95), jpegBytes(full, 92))
     }
 
     fun writeCard(cr: ContentResolver, contactId: Long, path: String, replace: Boolean, ultra: Boolean): Boolean {
@@ -412,6 +426,7 @@ object ContactsHelper {
         var tempA: Long? = null
         var tempB: Long? = null
         try {
+            if (cardCount(cr, contactId) != (if (replace) 1 else 0)) return false
             val raw = pickRawContact(cr, contactId) ?: return false
             val parts = buildCardParts(src, ultra, report)
             val thumb = parts.thumb
@@ -425,6 +440,10 @@ object ContactsHelper {
             if (a == null || b == null) return false
             val sha = Base64.encodeToString(MessageDigest.getInstance("SHA-1").digest(fullBytes), Base64.NO_WRAP)
             val ops = arrayListOf<ContentProviderOperation>()
+            ops.add(ContentProviderOperation.newAssertQuery(ContactsContract.Data.CONTENT_URI)
+                .withSelection("${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+                    arrayOf(contactId.toString(), CARD_MIME))
+                .withExpectedCount(if (replace) 1 else 0).build())
             if (replace) {
                 ops.add(ContentProviderOperation.newDelete(ContactsContract.Data.CONTENT_URI)
                     .withSelection("${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
@@ -452,7 +471,7 @@ object ContactsHelper {
     }
 
     /** Stores a JPEG in the photo store through a throw-away local contact. Returns (tempRawId, fileId). */
-    private fun storePhotoFile(cr: ContentResolver, jpeg: ByteArray): Pair<Long, Long>? {
+    private fun storePhotoFile(cr: ContentResolver, jpeg: ByteArray, stream: Boolean = jpeg.size > 512 * 1024): Pair<Long, Long>? {
         val rawUri = cr.insert(ContactsContract.RawContacts.CONTENT_URI, ContentValues().apply {
             putNull(ContactsContract.RawContacts.ACCOUNT_TYPE)
             putNull(ContactsContract.RawContacts.ACCOUNT_NAME)
@@ -460,7 +479,7 @@ object ContactsHelper {
         val rawId = ContentUris.parseId(rawUri)
         var keep = false
         try {
-            if (jpeg.size <= 512 * 1024) {
+            if (!stream) {
                 val values = ContentValues().apply {
                     put(ContactsContract.Data.RAW_CONTACT_ID, rawId)
                     put(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Photo.CONTENT_ITEM_TYPE)
@@ -494,6 +513,56 @@ object ContactsHelper {
         }
     }
 
+    @Synchronized
+    fun compareStorage(cr: ContentResolver, uri: Uri): String {
+        val report = StringBuilder("آزمایش با مخاطب‌های موقت\n")
+        val src = galleryBitmap(cr, uri, report) ?: return "خواندن عکس ناموفق بود"
+        report.append("ورودی پردازش: ${src.width}×${src.height}\n")
+        val parts = samsungParts(src, report)
+        runCatching {
+            cr.query(ContactsContract.DisplayPhoto.CONTENT_MAX_DIMENSIONS_URI,
+                arrayOf(ContactsContract.DisplayPhoto.DISPLAY_MAX_DIM), null, null, null)?.use {
+                if (it.moveToFirst()) report.append("حد اعلام‌شده عکس مخاطب: ${it.getInt(0)}\n")
+            }
+        }
+        for ((label, bytes) in listOf("برش" to parts.crop, "کامل" to parts.full)) {
+            var jpeg = bytes
+            if (jpeg.size > 512 * 1024) {
+                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                for (quality in listOf(90, 80, 65, 50)) {
+                    jpeg = jpegBytes(bitmap, quality)
+                    if (jpeg.size <= 512 * 1024) break
+                }
+            }
+            report.append("$label • ${jpeg.size} bytes\n")
+            for (stream in listOf(true, false)) {
+                report.append(if (stream) "DisplayPhoto: " else "Data.PHOTO: ")
+                if (!stream && jpeg.size > 512 * 1024) {
+                    report.append("حجم بیش از حد مجاز آزمایش\n")
+                    continue
+                }
+                try {
+                    val pair = storePhotoFile(cr, jpeg, stream)
+                    if (pair == null) report.append("ناموفق") else try {
+                        report.append(describeFile(cr, pair.second.toString()))
+                    } finally {
+                        val temp = ContentUris.withAppendedId(ContactsContract.RawContacts.CONTENT_URI, pair.first)
+                        if (cr.delete(temp, null, null) == 0) report.append(" • حذف موقت ناموفق")
+                    }
+                } catch (e: Exception) {
+                    report.append(e.javaClass.simpleName)
+                }
+                report.append("\n")
+            }
+        }
+        return report.toString()
+    }
+
+    private fun cardCount(cr: ContentResolver, id: Long): Int =
+        cr.query(ContactsContract.Data.CONTENT_URI, arrayOf(ContactsContract.Data._ID),
+            "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+            arrayOf(id.toString(), CARD_MIME), null)?.use { it.count } ?: error("خواندن کارت ناموفق بود")
+
     private fun galleryBitmap(cr: ContentResolver, uri: Uri, report: StringBuilder): Bitmap? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
@@ -518,6 +587,8 @@ object ContactsHelper {
         if (!q.equals("test", true) && q != "تست") return GUARD_MSG
         val (id, name) = findContacts(cr, q, 2).singleOrNull() ?: return GUARD_MSG
         if (!name.equals(q, true)) return GUARD_MSG
+        val count = cardCount(cr, id)
+        if (count > 1) return "این مخاطب $count کارت دارد. هیچ‌کدام تغییر نکرد. از مقایسه روش‌های ذخیره استفاده کن."
         val report = StringBuilder(if (ultra) "Ultra HD\n" else "معمولی\n")
         val src = if (gallery != null) {
             galleryBitmap(cr, gallery, report) ?: return "خواندن عکس گالری ناموفق بود"
@@ -527,20 +598,22 @@ object ContactsHelper {
                 ?.use { BitmapFactory.decodeStream(it) } ?: return "مخاطب آزمایشی عکس ندارد"
         }
         report.append("ورودی پردازش: ${src.width}×${src.height}\n")
-        if (!saveCard(cr, id, src, id in contactsWithCard(cr), ultra, report))
+        if (!saveCard(cr, id, src, count == 1, ultra, report))
             return report.append("ذخیره کارت ناموفق بود").toString()
         return report.append("پس از ذخیره:\n").append(cardFilesReport(cr, name)).toString()
     }
 
     fun removeTestCard(cr: ContentResolver, q: String): String {
         return try {
-            val (id, _) = guardTarget(cr, q) ?: return GUARD_MSG
-            val n = cr.delete(
-                ContactsContract.Data.CONTENT_URI,
-                "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
-                arrayOf(id.toString(), CARD_MIME)
-            )
-            "حذف شد: $n ردیف"
+            if (!q.equals("test", true) && q != "تست") return GUARD_MSG
+            val (id, name) = findContacts(cr, q, 2).singleOrNull() ?: return GUARD_MSG
+            if (!name.equals(q, true)) return GUARD_MSG
+            if (cardCount(cr, id) != 1) return "حذف فقط برای یک کارت یکتا مجاز است"
+            val op = ContentProviderOperation.newDelete(ContactsContract.Data.CONTENT_URI)
+                .withSelection("${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+                    arrayOf(id.toString(), CARD_MIME)).withExpectedCount(1).build()
+            cr.applyBatch(ContactsContract.AUTHORITY, arrayListOf(op))
+            "کارت حذف شد"
         } catch (e: Throwable) {
             "خطا: ${e.javaClass.simpleName}: ${e.message}"
         }
