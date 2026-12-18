@@ -83,18 +83,25 @@ class TelegramClient(private val ctx: Context) {
                         val u = call(TdApi.GetUser(id)) as TdApi.User
                         val ph = u.profilePhoto
                         if (ph != null && u.phoneNumber.isNotEmpty()) {
-                            // Prefer the largest size Telegram has; fall back to the 640px one.
-                            var fileId = ph.big.id
+                            val candidates = mutableListOf<TdApi.PhotoSize>()
                             try {
                                 val fi = call(TdApi.GetUserFullInfo(id)) as TdApi.UserFullInfo
-                                val best = fi.photo?.sizes?.maxByOrNull { it.width * it.height }
-                                if (best != null) fileId = best.photo.id
-                            } catch (_: Exception) {
-                            }
-                            val f = call(TdApi.DownloadFile(fileId, 1, 0, 0, true)) as TdApi.File
-                            if (f.local.isDownloadingCompleted && f.local.path.isNotEmpty()) {
+                                fi.photo?.takeIf { it.id == ph.id }?.sizes?.let { candidates.addAll(it) }
+                                if (candidates.none { it.height > 640 }) {
+                                    val history = call(TdApi.GetUserProfilePhotos(id, 0, 3)) as TdApi.ChatPhotos
+                                    history.photos.firstOrNull { it.id == ph.id }?.sizes?.let { candidates.addAll(it) }
+                                }
+                            } catch (e: CancellationException) { throw e } catch (_: Exception) {}
+                            val files = candidates.filter { it.width >= 640 && it.height >= 640 }
+                                .sortedByDescending { it.width.toLong()*it.height }.map { it.photo.id } + ph.big.id
+                            for (fileId in files.distinct()) {
+                                val f = try {
+                                    call(TdApi.DownloadFile(fileId, 1, 0, 0, true)) as TdApi.File
+                                } catch (e: CancellationException) { throw e } catch (_: Exception) { continue }
+                                if (!f.local.isDownloadingCompleted || f.local.path.isEmpty()) continue
                                 val k = Phones.key(u.phoneNumber)
                                 if (k.length >= 7) result[k] = TgPhoto("${u.firstName} ${u.lastName}".trim(), f.local.path)
+                                break
                             }
                         }
                     } catch (_: Exception) {

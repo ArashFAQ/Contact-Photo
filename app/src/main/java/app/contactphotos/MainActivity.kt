@@ -495,13 +495,15 @@ class MainActivity : Activity() {
             val p = found[c.id] ?: continue
             matched++
             val area = ContactsHelper.pixelArea(p.path)
+            if (area <= 0) continue
             val prevArea = prefs.getLong("area_${c.id}", 0L)
+            val cardArea = prefs.getLong("cardArea_${c.id}", prevArea)
             // a photo we already applied (maybe from another app) that is as big or bigger wins
             val better = prevArea == 0L || area > prevArea
             val needCard = makeCard && c.id !in cardIds
             val upgrade = ultra && makeCard && !needCard && area > 0 &&
-                area >= prevArea && !prefs.getBoolean("uhd25_${c.id}", false)
-            if (!better && !needCard && !upgrade) continue
+                area >= cardArea && !prefs.getBoolean("uhd27_${c.id}", false)
+            if (!better && !needCard && !upgrade && !(makeCard && area > cardArea)) continue
             val hash = md5(File(p.path).readBytes())
             var photoConf = false
             var cardConf = false
@@ -519,10 +521,9 @@ class MainActivity : Activity() {
                 if (needCard) {
                     if (ContactsHelper.writeCard(cr, c.id, p.path, false, ultra)) {
                         cardsAdded++
-                        prefs.edit().putString("c_${c.id}", hash).putBoolean("uhd25_${c.id}", ultra).apply()
-                        if (better) prefs.edit().putLong("area_${c.id}", area).apply()
+                        prefs.edit().putString("c_${c.id}", hash).putBoolean("uhd27_${c.id}", ultra).putLong("cardArea_${c.id}", area).apply()
                     } else cardsFailed++
-                } else if (upgrade || better && prefs.getString("c_${c.id}", null) != hash) {
+                } else if (upgrade || area > cardArea && prefs.getString("c_${c.id}", null) != hash) {
                     cardConf = true
                 }
             }
@@ -636,14 +637,50 @@ class MainActivity : Activity() {
         val edit = prefs.edit()
         if (card) {
             if (!ContactsHelper.writeCard(contentResolver, id, path, true, useUltra)) return false
-            edit.putString("c_$id", c.hash).putBoolean("uhd25_$id", useUltra)
+            edit.putLong("cardArea_$id", area).putString("c_$id", c.hash).putBoolean("uhd27_$id", useUltra)
         } else {
             val jpeg = ContactsHelper.prepareJpeg(path) ?: return false
             if (!ContactsHelper.writePhoto(contentResolver, id, jpeg)) return false
-            edit.putString("h_$id", c.hash)
+            edit.putLong("area_$id", area).putString("h_$id", c.hash)
         }
-        edit.putLong("area_$id", area).apply()
+        edit.apply()
         return true
+    }
+
+    private fun previewCard(c: Conflict) {
+        val dialog = android.app.Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen)
+        val frame = FrameLayout(this)
+        val image = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        frame.addView(image, -1, -1)
+        val controls = LinearLayout(this).apply { gravity = Gravity.CENTER }
+        val toggle = Button(this).apply { text = "در حال پردازش…"; isEnabled = false }
+        controls.addView(toggle)
+        controls.addView(Button(this).apply { text = "بستن"; setOnClickListener { dialog.dismiss() } })
+        frame.addView(controls, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        dialog.setContentView(frame)
+        dialog.show()
+        val job = scope.launch {
+            val (fresh, old) = withContext(Dispatchers.IO) {
+                val fresh = runCatching { ContactsHelper.preview(c.photo.path) }.getOrNull()
+                val old = runCatching { ContactsHelper.currentCard(contentResolver, c.contact.id) }.getOrNull()
+                fresh to old
+            }
+            if (fresh == null) {
+                toast("پیش‌نمایش آماده نشد")
+                dialog.dismiss()
+                return@launch
+            }
+            image.setImageBitmap(fresh)
+            toggle.text = if (old == null) "کارت فعلی در دسترس نیست" else "نمایش کارت فعلی"
+            toggle.isEnabled = old != null
+            var showingNew = true
+            toggle.setOnClickListener {
+                showingNew = !showingNew
+                image.setImageBitmap(if (showingNew) fresh else old)
+                toggle.text = if (showingNew) "نمایش کارت فعلی" else "نمایش کارت جدید"
+            }
+        }
+        dialog.setOnDismissListener { job.cancel(); image.setImageDrawable(null) }
     }
 
     private fun showReview(conflicts: List<Conflict>, summary: String) {
@@ -689,6 +726,7 @@ class MainActivity : Activity() {
                     { ContactsHelper.thumbFromFile(c.photo.path) },
                     { "عکس جدید " + ContactsHelper.dimsOfFile(c.photo.path) }
                 )
+                if (ultra) btn("مقایسه تمام‌صفحه کارت") { previewCard(c) }
             }
         }
     }

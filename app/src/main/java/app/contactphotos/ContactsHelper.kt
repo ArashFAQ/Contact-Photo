@@ -377,12 +377,28 @@ object ContactsHelper {
     private fun samsungParts(src: Bitmap, report: StringBuilder?): CardParts {
         val (w, h, x, y, cw, ch) = CardSize.layout(src.width, src.height, faceCenterX(src, true))
         val full = Bitmap.createScaledBitmap(src, w, h, true)
-        val region = Bitmap.createBitmap(full, x, y, cw, ch)
-        val crop = Bitmap.createScaledBitmap(region, 1080, 2340, true)
+        // Use the source crop directly when possible, avoiding a downscale followed by enlargement.
+        val left = (x.toLong()*src.width/w).toInt()
+        val top = (y.toLong()*src.height/h).toInt()
+        val rw = Math.round(cw.toFloat()*src.width/w).coerceIn(1, src.width-left)
+        val rh = Math.round(ch.toFloat()*src.height/h).coerceIn(1, src.height-top)
+        val crop = if (rw <= 1080 && rh <= 2340) {
+            val pixels = IntArray(rw*rh)
+            src.getPixels(pixels, 0, rw, left, top, rw, rh)
+            val scaled = CardDetail.enlarge(pixels, rw, rh, 1080, 2340)
+            Bitmap.createBitmap(scaled, 1080, 2340, Bitmap.Config.ARGB_8888)
+        } else {
+            Bitmap.createBitmap(1080,2340,Bitmap.Config.ARGB_8888).also { target ->
+                android.graphics.Canvas(target).drawBitmap(src,
+                    android.graphics.Rect(left,top,left+rw,top+rh), android.graphics.Rect(0,0,1080,2340),
+                    android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
+            }
+        }
+        report?.append("برش از منبع: ${rw}×${rh}\n")
         val thumb = Bitmap.createScaledBitmap(crop, 166, 360, true)
         val json = """{"crop_rect":[$x,$y,${x+cw},${y+ch}],"square_crop_rect":[0,708,1080,1788],"name_color":"adaptive,-16777216"}"""
         report?.append("برش قبل از ذخیره: 1080×2340\nعکس کامل: ${w}×${h}\n")
-        return CardParts(json, jpegBytes(thumb, 90), jpegBytes(crop, 97), jpegBytes(full, 97))
+        return CardParts(json, jpegBytes(thumb, 90), jpegBytes(crop, 99), jpegBytes(full, 99))
     }
 
     private fun buildCardParts(src: Bitmap, ultra: Boolean, report: StringBuilder?): CardParts {
@@ -413,12 +429,32 @@ object ContactsHelper {
         return CardParts(json, jpegBytes(small, 90), jpegBytes(crop, 95), jpegBytes(full, 92))
     }
 
-    fun writeCard(cr: ContentResolver, contactId: Long, path: String, replace: Boolean, ultra: Boolean): Boolean {
+    private fun decodeCard(path: String): Bitmap? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(path, options)
         options.inSampleSize = CardSize.sample(options.outWidth, options.outHeight)
         options.inJustDecodeBounds = false
-        val src = BitmapFactory.decodeFile(path, options) ?: return false
+        return BitmapFactory.decodeFile(path, options)
+    }
+
+    fun preview(path: String): Bitmap? {
+        val src = decodeCard(path) ?: return null
+        val bytes = samsungParts(src, null).crop
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    }
+
+    fun currentCard(cr: ContentResolver, id: Long): Bitmap? {
+        val file = cr.query(ContactsContract.Data.CONTENT_URI, arrayOf("data2"),
+            "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+            arrayOf(id.toString(), CARD_MIME), null)?.use {
+            if (it.count == 1 && it.moveToFirst()) it.getLong(0) else null
+        } ?: return null
+        val uri = ContentUris.withAppendedId(ContactsContract.DisplayPhoto.CONTENT_URI, file)
+        return cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+    }
+
+    fun writeCard(cr: ContentResolver, contactId: Long, path: String, replace: Boolean, ultra: Boolean): Boolean {
+        val src = decodeCard(path) ?: return false
         return saveCard(cr, contactId, src, replace, ultra)
     }
 
