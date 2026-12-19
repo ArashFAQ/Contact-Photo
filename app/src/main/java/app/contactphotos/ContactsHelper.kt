@@ -33,6 +33,19 @@ object ContactsHelper {
         "com.google.android.apps.tachyon", "com.facebook.auth.login"
     )
 
+    fun pickedNumber(cr: ContentResolver, uri: Uri, country: String): Pair<PhoneContact, String> {
+        require(uri.scheme == "content" && uri.authority == ContactsContract.AUTHORITY)
+        val rowId = ContentUris.parseId(uri).toString()
+        val fields = arrayOf(Phone.CONTACT_ID, Phone.DISPLAY_NAME, Phone.NUMBER, Phone.PHOTO_URI)
+        return cr.query(Phone.CONTENT_URI, fields, "${Phone._ID}=?", arrayOf(rowId), null)?.use {
+            require(it.count == 1 && it.moveToFirst())
+            val raw = it.getString(2)
+            val number = requireNotNull(SingleNumber.normalize(raw, country))
+            PhoneContact(it.getLong(0), it.getString(1) ?: raw, mutableSetOf(Phones.key(raw)),
+                it.getString(3), mutableSetOf(raw)) to number
+        } ?: error("شماره پیدا نشد")
+    }
+
     fun load(cr: ContentResolver): List<PhoneContact> {
         val map = LinkedHashMap<Long, PhoneContact>()
         val cols = arrayOf(Phone.CONTACT_ID, Phone.DISPLAY_NAME, Phone.NUMBER, Phone.PHOTO_URI)
@@ -671,7 +684,7 @@ object ContactsHelper {
         return report.toString()
     }
 
-    private fun cardCount(cr: ContentResolver, id: Long): Int =
+    fun cardCount(cr: ContentResolver, id: Long): Int =
         cr.query(ContactsContract.Data.CONTENT_URI, arrayOf(ContactsContract.Data._ID),
             "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
             arrayOf(id.toString(), CARD_MIME), null)?.use { it.count } ?: error("خواندن کارت ناموفق بود")

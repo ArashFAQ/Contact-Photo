@@ -240,6 +240,10 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 705) {
+            if (resultCode == RESULT_OK) data?.data?.let { confirmTelegramNumber(it) }
+            return
+        }
         if (requestCode != 704 || resultCode != RESULT_OK) return
         val uri = data?.data
         if (uri?.scheme != "content") {
@@ -448,7 +452,8 @@ class MainActivity : Activity() {
         title("عکس مخاطب‌ها از تلگرام")
         label("مخاطبینی که عکس ندارند خودکار عکس می‌گیرند. برای مخاطبینی که از قبل عکس دارند، اول عکس‌ها را نشانت می‌دهم و تو انتخاب می‌کنی.")
         if (message != null) label(message)
-        btn("شروع همگام‌سازی") { runSync() }
+        btn("دریافت عکس یک مخاطب") { pickTelegramNumber() }
+        btn("همگام‌سازی همه مخاطبین") { runSync() }
         status = label("")
         btn("خروج از حساب تلگرام") {
             fire(TdApi.LogOut())
@@ -457,29 +462,84 @@ class MainActivity : Activity() {
         btn("بازگشت به منو") { showMenu() }
     }
 
-    private fun runSync() {
-        if (!hasPerms()) { toast("اول دسترسی مخاطبین را بده"); requestPermissions(perms, 1); return }
+    private fun pickTelegramNumber() {
+        if (!hasPerms()) { requestPermissions(perms, 1); return }
+        val pick = Intent(Intent.ACTION_PICK, android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_URI)
+        try {
+            startActivityForResult(pick, 705)
+        } catch (_: android.content.ActivityNotFoundException) {
+            toast("انتخاب‌گر شماره در دسترس نیست")
+        }
+    }
+
+    private fun confirmTelegramNumber(uri: Uri) {
         source = "tg"
-        status?.text = "در حال خواندن مخاطبین..."
+        showMsg("در حال خواندن شماره انتخابی…")
         scope.launch {
             try {
-                val r = withContext(Dispatchers.IO) { doSync() }
-                finish(r)
+                val (contact, number) = withContext(Dispatchers.IO) {
+                    ContactsHelper.pickedNumber(contentResolver, uri, prefs.getString("cc", "98") ?: "98")
+                }
+                showHome()
+                android.app.AlertDialog.Builder(this@MainActivity)
+                    .setTitle(contact.name)
+                    .setMessage("فقط این شماره در تلگرام جست‌وجو شود؟\n\u200e+$number\nعکس و کارت خالی در صورت فعال بودن تکمیل می‌شوند.")
+                    .setNegativeButton("لغو", null)
+                    .setPositiveButton("دریافت عکس") { _, _ -> runSync(contact to number) }
+                    .show()
             } catch (e: Exception) {
-                status?.text = "خطا: ${e.message}"
+                showHome("شماره خوانده نشد. یک شماره با کد کشور انتخاب کن.")
             }
         }
     }
 
-    private suspend fun doSync(): SyncResult {
-        val contacts = ContactsHelper.load(contentResolver)
-        val photos = tg.fetchPhotos { d, t -> runOnUiThread { status?.text = "دریافت عکس‌ها از تلگرام: $d از $t" } }
-        val found = HashMap<Long, TgPhoto>()
-        for (c in contacts) {
-            val p = c.keys.firstNotNullOfOrNull { photos[it] } ?: continue
-            found[c.id] = p
+    private var telegramJob: Job? = null
+
+    private fun runSync(single: Pair<PhoneContact, String>? = null) {
+        if (telegramJob?.isActive == true) return
+        if (!hasPerms()) { toast("اول دسترسی مخاطبین را بده"); requestPermissions(perms, 1); return }
+        source = "tg"
+        clear()
+        title(if (single == null) "همگام‌سازی همه" else single.first.name)
+        status = label("در حال دریافت از تلگرام…")
+        val cancel = btn("توقف دریافت") { telegramJob?.cancel() }
+        telegramJob = scope.launch {
+            try {
+                val contacts: List<PhoneContact>
+                val found: Map<Long, TgPhoto>
+                if (single != null) {
+                    val (contact, number) = single
+                    val photo = withTimeout(45000L) { tg.fetchOne(number) }
+                    if (photo == null) {
+                        showHome("برای شمارهٔ انتخابی عکس قابل دسترسی پیدا نشد. حریم خصوصی تلگرام می‌تواند علت باشد.")
+                        return@launch
+                    }
+                    contacts = listOf(contact)
+                    found = mapOf(contact.id to photo)
+                } else {
+                    contacts = withContext(Dispatchers.IO) { ContactsHelper.load(contentResolver) }
+                    val keys = contacts.flatMap { it.keys }.toSet()
+                    val progress = status
+                    val photos = tg.fetchPhotos(keys) { d, t ->
+                        runOnUiThread { progress?.text = "بررسی مخاطبین تلگرام: $d از $t" }
+                    }
+                    found = contacts.mapNotNull { c ->
+                        c.keys.firstNotNullOfOrNull { photos[it] }?.let { c.id to it }
+                    }.toMap()
+                }
+                ensureActive()
+                cancel.visibility = View.GONE
+                status?.text = "در حال پردازش عکس‌ها…"
+                val r = withContext(Dispatchers.IO) { process(contacts, found) }
+                finish(r)
+            } catch (_: TimeoutCancellationException) {
+                showHome("تلگرام به‌موقع پاسخ نداد. دوباره تلاش کن.")
+            } catch (_: CancellationException) {
+                if (!isDestroyed) showHome("دریافت متوقف شد.")
+            } catch (e: Exception) {
+                showHome("خطا: ${e.message}")
+            }
         }
-        return process(contacts, found)
     }
 
     // ---------- shared: apply / review ----------
@@ -488,7 +548,11 @@ class MainActivity : Activity() {
     private fun process(contacts: List<PhoneContact>, found: Map<Long, TgPhoto>, note: String? = null): SyncResult {
         val cr = contentResolver
         val makeCard = prefs.getBoolean("make_card", true)
-        val cardIds: Set<Long> = if (makeCard) ContactsHelper.contactsWithCard(cr) else emptySet()
+        val cardIds: Set<Long> = when {
+            !makeCard -> emptySet()
+            contacts.size == 1 -> setOf(contacts.single().id).filterTo(mutableSetOf()) { ContactsHelper.cardCount(cr, it) > 0 }
+            else -> ContactsHelper.contactsWithCard(cr)
+        }
         var added = 0; var failed = 0; var matched = 0; var cardsAdded = 0; var cardsFailed = 0
         val conflicts = mutableListOf<Conflict>()
         for (c in contacts) {

@@ -70,8 +70,44 @@ class TelegramClient(private val ctx: Context) {
         })
     }
 
+    suspend fun fetchOne(number: String): TgPhoto? {
+        val user = try {
+            call(TdApi.SearchUserByPhoneNumber("+$number", false)) as TdApi.User
+        } catch (e: Exception) {
+            if (e.message?.startsWith("404:") == true) return null
+            throw e
+        }
+        if (user.phoneNumber.isNotBlank() && SingleNumber.digits(user.phoneNumber) != number)
+            error("شمارهٔ حساب تلگرام با شمارهٔ انتخابی تطابق ندارد")
+        return downloadCurrent(user, true)
+    }
+
+    private suspend fun downloadCurrent(u: TdApi.User, checkHistory: Boolean): TgPhoto? {
+        val ph = u.profilePhoto ?: return null
+        val id = u.id
+        val candidates = mutableListOf<TdApi.PhotoSize>()
+        try {
+            val fi = call(TdApi.GetUserFullInfo(id)) as TdApi.UserFullInfo
+            fi.photo?.takeIf { it.id == ph.id }?.sizes?.let { candidates.addAll(it) }
+            if (checkHistory && candidates.none { it.height > 640 }) {
+                val history = call(TdApi.GetUserProfilePhotos(id, 0, 3)) as TdApi.ChatPhotos
+                history.photos.firstOrNull { it.id == ph.id }?.sizes?.let { candidates.addAll(it) }
+            }
+        } catch (e: CancellationException) { throw e } catch (_: Exception) {}
+        val files = candidates.filter { it.width >= 640 && it.height >= 640 }
+            .sortedByDescending { it.width.toLong()*it.height }.map { it.photo.id } + ph.big.id
+        for (fileId in files.distinct()) {
+            val f = try {
+                call(TdApi.DownloadFile(fileId, 1, 0, 0, true)) as TdApi.File
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { continue }
+            if (!f.local.isDownloadingCompleted || f.local.path.isEmpty()) continue
+            return TgPhoto("${u.firstName} ${u.lastName}".trim(), f.local.path)
+        }
+        return null
+    }
+
     /** Downloads profile photos of the user's Telegram contacts. Key = last 10 digits of phone. */
-    suspend fun fetchPhotos(onProgress: (Int, Int) -> Unit): Map<String, TgPhoto> = coroutineScope {
+    suspend fun fetchPhotos(keys: Set<String>, onProgress: (Int, Int) -> Unit): Map<String, TgPhoto> = coroutineScope {
         val ids = (call(TdApi.GetContacts()) as TdApi.Users).userIds
         val result = ConcurrentHashMap<String, TgPhoto>()
         val sem = Semaphore(6)
@@ -81,31 +117,9 @@ class TelegramClient(private val ctx: Context) {
                 sem.withPermit {
                     try {
                         val u = call(TdApi.GetUser(id)) as TdApi.User
-                        val ph = u.profilePhoto
-                        if (ph != null && u.phoneNumber.isNotEmpty()) {
-                            val candidates = mutableListOf<TdApi.PhotoSize>()
-                            try {
-                                val fi = call(TdApi.GetUserFullInfo(id)) as TdApi.UserFullInfo
-                                fi.photo?.takeIf { it.id == ph.id }?.sizes?.let { candidates.addAll(it) }
-                                if (candidates.none { it.height > 640 }) {
-                                    val history = call(TdApi.GetUserProfilePhotos(id, 0, 3)) as TdApi.ChatPhotos
-                                    history.photos.firstOrNull { it.id == ph.id }?.sizes?.let { candidates.addAll(it) }
-                                }
-                            } catch (e: CancellationException) { throw e } catch (_: Exception) {}
-                            val files = candidates.filter { it.width >= 640 && it.height >= 640 }
-                                .sortedByDescending { it.width.toLong()*it.height }.map { it.photo.id } + ph.big.id
-                            for (fileId in files.distinct()) {
-                                val f = try {
-                                    call(TdApi.DownloadFile(fileId, 1, 0, 0, true)) as TdApi.File
-                                } catch (e: CancellationException) { throw e } catch (_: Exception) { continue }
-                                if (!f.local.isDownloadingCompleted || f.local.path.isEmpty()) continue
-                                val k = Phones.key(u.phoneNumber)
-                                if (k.length >= 7) result[k] = TgPhoto("${u.firstName} ${u.lastName}".trim(), f.local.path)
-                                break
-                            }
-                        }
-                    } catch (_: Exception) {
-                    }
+                        val key = Phones.key(u.phoneNumber)
+                        if (key in keys) downloadCurrent(u, false)?.let { result[key] = it }
+                    } catch (e: CancellationException) { throw e } catch (_: Exception) {}
                     synchronized(this@TelegramClient) { done++; onProgress(done, ids.size) }
                 }
             }
