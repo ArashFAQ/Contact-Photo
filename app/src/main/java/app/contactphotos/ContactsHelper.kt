@@ -33,17 +33,25 @@ object ContactsHelper {
         "com.google.android.apps.tachyon", "com.facebook.auth.login"
     )
 
-    fun pickedNumber(cr: ContentResolver, uri: Uri, country: String): Pair<PhoneContact, String> {
-        require(uri.scheme == "content" && uri.authority == ContactsContract.AUTHORITY)
-        val rowId = ContentUris.parseId(uri).toString()
+    fun searchNumbers(cr: ContentResolver, query: String): List<PhoneContact> {
         val fields = arrayOf(Phone.CONTACT_ID, Phone.DISPLAY_NAME, Phone.NUMBER, Phone.PHOTO_URI)
-        return cr.query(Phone.CONTENT_URI, fields, "${Phone._ID}=?", arrayOf(rowId), null)?.use {
-            require(it.count == 1 && it.moveToFirst())
-            val raw = it.getString(2)
-            val number = requireNotNull(SingleNumber.normalize(raw, country))
-            PhoneContact(it.getLong(0), it.getString(1) ?: raw, mutableSetOf(Phones.key(raw)),
-                it.getString(3), mutableSetOf(raw)) to number
-        } ?: error("شماره پیدا نشد")
+        val filter = if (query.any { it.isLetter() }) query else SingleNumber.digits(query)
+        val uri = if (filter.isEmpty()) Phone.CONTENT_URI else Uri.withAppendedPath(
+            Phone.CONTENT_FILTER_URI, Uri.encode(filter))
+        val limit = if (filter.isEmpty()) 12 else 30
+        val rows = linkedMapOf<Pair<Long, String>, PhoneContact>()
+        val order = if (filter.isEmpty()) "contact_last_updated_timestamp DESC" else Phone.DISPLAY_NAME + " ASC"
+        cr.query(uri, fields, null, null, order)?.use { cursor ->
+            while (rows.size < limit && cursor.moveToNext()) {
+                val id = cursor.getLong(0)
+                val raw = cursor.getString(2) ?: continue
+                val digits = SingleNumber.digits(raw)
+                if (digits.length < 7) continue
+                rows[id to digits] = PhoneContact(id, cursor.getString(1) ?: raw,
+                    mutableSetOf(Phones.key(raw)), cursor.getString(3), mutableSetOf(raw))
+            }
+        } ?: error("contacts unavailable")
+        return rows.values.toList()
     }
 
     fun load(cr: ContentResolver): List<PhoneContact> {

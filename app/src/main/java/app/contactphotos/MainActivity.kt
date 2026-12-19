@@ -240,10 +240,6 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 705) {
-            if (resultCode == RESULT_OK) data?.data?.let { confirmTelegramNumber(it) }
-            return
-        }
         if (requestCode != 704 || resultCode != RESULT_OK) return
         val uri = data?.data
         if (uri?.scheme != "content") {
@@ -464,33 +460,74 @@ class MainActivity : Activity() {
 
     private fun pickTelegramNumber() {
         if (!hasPerms()) { requestPermissions(perms, 1); return }
-        val pick = Intent(Intent.ACTION_PICK, android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_URI)
-        try {
-            startActivityForResult(pick, 705)
-        } catch (_: android.content.ActivityNotFoundException) {
-            toast("انتخاب‌گر شماره در دسترس نیست")
-        }
-    }
-
-    private fun confirmTelegramNumber(uri: Uri) {
-        source = "tg"
-        showMsg("در حال خواندن شماره انتخابی…")
-        scope.launch {
-            try {
-                val (contact, number) = withContext(Dispatchers.IO) {
-                    ContactsHelper.pickedNumber(contentResolver, uri, prefs.getString("cc", "98") ?: "98")
+        clear()
+        title("دریافت عکس یک مخاطب")
+        label("نام یا شماره را جست‌وجو کن. فقط شماره‌ای که تأیید می‌کنی به تلگرام فرستاده می‌شود.")
+        val input = edit("نام یا شماره", InputType.TYPE_CLASS_TEXT)
+        val country = edit("کد کشور شماره‌های محلی", InputType.TYPE_CLASS_NUMBER, "98")
+        btn("بازگشت") { showHome() }
+        val hint = label("")
+        val results = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        holder.addView(results)
+        var search: Job? = null
+        fun refresh() {
+            search?.cancel()
+            results.removeAllViews()
+            val query = input.text.toString().trim()
+            hint.text = "جست‌وجو در گوشی…"
+            search = scope.launch {
+                try {
+                    if (query.isNotEmpty()) delay(250)
+                    val rows = withContext(Dispatchers.IO) {
+                        ContactsHelper.searchNumbers(contentResolver, query)
+                    }
+                    if (results.parent == null) return@launch
+                    hint.text = when {
+                        rows.isEmpty() -> "شماره‌ای پیدا نشد. بخشی از نام یا شماره را امتحان کن."
+                        query.isEmpty() -> "آخرین مخاطب‌های ویرایش‌شده"
+                        rows.size >= 30 -> "۳۰ نتیجه اول • برای محدود کردن نتایج بیشتر بنویس"
+                        else -> "شمارهٔ مورد نظر را انتخاب کن"
+                    }
+                    for (contact in rows) {
+                        val raw = contact.raws.single()
+                        results.addView(Button(this@MainActivity).apply {
+                            setAllCaps(false)
+                            text = contact.name + "\n\u200e" + raw
+                            setOnClickListener {
+                                val cc = SingleNumber.digits(country.text.toString()).trimStart('0')
+                                if (cc.length !in 1..3) {
+                                    country.error = "کد کشور را وارد کن"
+                                    return@setOnClickListener
+                                }
+                                val number = SingleNumber.normalize(raw, cc)
+                                if (number == null) {
+                                    toast("شماره معتبر نیست. شماره را در مخاطبین بررسی کن.")
+                                    return@setOnClickListener
+                                }
+                                android.app.AlertDialog.Builder(this@MainActivity)
+                                    .setTitle(contact.name)
+                                    .setMessage("فقط این شماره در تلگرام جست‌وجو شود؟\n\u200e+$number\nعکس خالی و در صورت فعال بودن، کارت خالی تکمیل می‌شود.")
+                                    .setNegativeButton("لغو", null)
+                                    .setPositiveButton("دریافت عکس") { _, _ -> runSync(contact to number) }
+                                    .show()
+                            }
+                        })
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: SecurityException) {
+                    hint.text = "اجازه دسترسی به مخاطبین را در تنظیمات گوشی فعال کن."
+                } catch (_: Exception) {
+                    hint.text = "خواندن فهرست ممکن نشد. نام یا شماره را جست‌وجو کن."
                 }
-                showHome()
-                android.app.AlertDialog.Builder(this@MainActivity)
-                    .setTitle(contact.name)
-                    .setMessage("فقط این شماره در تلگرام جست‌وجو شود؟\n\u200e+$number\nعکس و کارت خالی در صورت فعال بودن تکمیل می‌شوند.")
-                    .setNegativeButton("لغو", null)
-                    .setPositiveButton("دریافت عکس") { _, _ -> runSync(contact to number) }
-                    .show()
-            } catch (e: Exception) {
-                showHome("شماره خوانده نشد. یک شماره با کد کشور انتخاب کن.")
             }
         }
+        input.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) { refresh() }
+        })
+        refresh()
     }
 
     private var telegramJob: Job? = null
